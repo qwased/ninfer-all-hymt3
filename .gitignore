@@ -87,6 +87,13 @@ dist/
 # large (100 KB+ each) for something only the person who captured them can act on.
 repro/
 
+# codebase-memory index cache (generated locally, large binary graph).
+.codebase-memory/
+
+# Local HY-MT3 archive: measurement corpora and captured run data (the documentation is tracked).
+/docs/hy-mt3/data/
+/docs/hy-mt3/workload-suite/runs/
+
 # WebUI releases unpacked by scripts/fetch-webui.sh for -DNINFER_WEBUI_DIR.
 third_party/webui/
 # FFmpeg and dav1d release archives fetched by scripts/fetch-media-sources.sh.

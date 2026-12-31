@@ -4,6 +4,7 @@
 #include <string_view>
 
 int run_softmax_attention_causal_cache_tests();
+int run_softmax_attention_d128_tests();
 int run_softmax_attention_dflash2_tests();
 int run_softmax_attention_int8_prompt_tests();
 int run_softmax_attention_prompt_split_tests();
@@ -46,6 +47,8 @@ int run_guarded(const char* what, int (*suite)()) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--d128-only")
+        return run_guarded("D128 INT8-G64 and BF16", run_softmax_attention_d128_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--quantized-depth-only")
         return run_guarded("quantized depth", run_softmax_attention_quantized_depth_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--wide-only")
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
     if (argc != 1) {
         std::cerr
             << "usage: ninfer_softmax_attention_test "
-               "[--dflash2-only|--nvfp4-only|--k8v4-only|--rk4v4-e8-only|--rk2v4-e8-only|"
+               "[--d128-only|--dflash2-only|--nvfp4-only|--k8v4-only|--rk4v4-e8-only|--rk2v4-e8-only|"
                "--int8-prompt-only|--prompt-splits-only|--small-t-tiers-only|--fp8-prompt-only|"
                "--pack-gqa-only|--wide-only|--parallel-tiles-only|--quantized-depth-only|"
                "--tensor-shares-only|--position-split-only|--invariant-only|"

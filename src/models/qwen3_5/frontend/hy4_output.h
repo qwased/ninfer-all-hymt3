@@ -36,14 +36,21 @@ struct Hy4Markers {
     std::int32_t think_open  = -1;
     std::int32_t think_close = -1;
     std::int32_t calls_open  = -1;
+    bool hyv3 = false;
+    [[nodiscard]] std::string_view calls_begin() const noexcept {
+        return hyv3 ? "<tool_calls>" : kHy4CallsOpen;
+    }
+    [[nodiscard]] std::string_view calls_end() const noexcept {
+        return hyv3 ? "</tool_calls>" : kHy4CallsClose;
+    }
 
-    [[nodiscard]] static Hy4Markers from(const Tokenizer& tokenizer);
+    [[nodiscard]] static Hy4Markers from(const Tokenizer& tokenizer, bool hyv3 = false);
 };
 
 // Parse one or more `<tool_call:opensource>...</tool_call:opensource>` inside a calls block.
 [[nodiscard]] bool parse_hy4_calls(std::string_view region, const ToolCallOutputContract& contract,
                                    std::vector<GeneratedToolCall>& out,
-                                   ToolCallParseDiagnostics& diagnostics);
+                                   ToolCallParseDiagnostics& diagnostics, bool hyv3 = false);
 
 class Hy4ToolCallDecoder {
 public:
@@ -53,7 +60,8 @@ public:
         ToolCallParseDiagnostics diagnostics;
     };
 
-    explicit Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
+    explicit Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
+                                bool hyv3 = false);
 
     [[nodiscard]] std::string feed(std::string_view text);
     [[nodiscard]] Terminal finish();
@@ -66,6 +74,7 @@ private:
     bool in_block_            = false;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
+    bool hyv3_ = false;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

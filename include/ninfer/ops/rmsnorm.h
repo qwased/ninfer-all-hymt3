@@ -33,8 +33,9 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
  * gguf::quantize_vector_activation writes from the stored `out`, so a product reading it computes
  * what it computes from `out`; `transposed` writes PTQ1_0's transposed form (k a multiple of 128),
  * as ops::gguf_vector_input names the form a product reads. `out` is the same as rmsnorm's. Only
- * BF16 rows that rmsnorm_quantize_supported admits (by the norm's `weight`, D = weight.ne[0]) take
- * it; k is a multiple of 32 and of D.
+ * BF16 rows that rmsnorm_quantize_supported admits (by the norm's `weight`, D = weight.ne[0];
+ * BF16 gain on the BF16 routes, or FP32 gain on D = 2048 plain) take it; k is a multiple of 32
+ * and of D.
  */
 [[nodiscard]] bool rmsnorm_quantize_supported(const Tensor& weight, bool unit_offset, bool gated);
 void rmsnorm_quantize(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,

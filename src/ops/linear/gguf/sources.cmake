@@ -62,6 +62,12 @@ target_include_directories(ninfer_ggml_quants PRIVATE
   "${NINFER_GGML_QUANTS_ROOT}/src")
 ninfer_cuda_non_rdc_archive(ninfer_ggml_quants)
 ninfer_cuda_fp8_units(ninfer_ggml_quants "/(ggml_bridge|ggml_mmq_nvfp4)\\.cu$")
+if(WIN32)
+  # The bridge instantiates every block-quant decoder and expert kernel; the compact expert
+  # kernels push its MSVC host object past the default 65,279-section limit (C1128).
+  set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/ggml_bridge.cu" PROPERTIES
+    COMPILE_OPTIONS "-Xcompiler=/bigobj")
+endif()
 target_compile_options(ninfer_ggml_quants PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcudafe=--diag_suppress=177>)

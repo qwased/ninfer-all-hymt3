@@ -22,6 +22,7 @@
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/hy4_flash_core.h"
+#include "runtime/engine/hyv3_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
@@ -51,10 +52,10 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a core of their
-// own, not the Qwen3.5 load and Program.
+// Families with their own load and execution core.
 bool own_family_artifact(const std::filesystem::path& path) {
-    return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
+    return runtime::is_hyv3_artifact(path) || runtime::is_gemma4_artifact(path) ||
+           runtime::is_flint_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
@@ -87,6 +88,18 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    if (runtime::is_hyv3_artifact(options.artifact_path)) {
+        auto& cache = options.context_cache;
+        if (!cache.disk_kv_path.empty() || !cache.hybrid.persistent_file.empty() ||
+            cache.host_cache_budget_bytes.value_or(0) != 0 || cache.host_cache_auto) {
+            throw std::invalid_argument("HYV3 keeps active KV on the device only");
+        }
+        cache.enabled = false;
+        cache.host_cache_budget_bytes.reset();
+        cache.host_cache_sharing = false;
+        options.prefill_stall_round_budget = false;
+        return options;
+    }
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
     }
@@ -180,7 +193,8 @@ EngineOptions with_family_attention(EngineOptions options) {
     }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
-                                       runtime::is_hy4_flash_artifact(options.artifact_path))) {
+                                       runtime::is_hy4_flash_artifact(options.artifact_path) ||
+                                       runtime::is_hyv3_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
     if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
@@ -694,7 +708,8 @@ public:
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
+                              std::unique_ptr<runtime::Hyv3Core>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(with_family_speculation(
@@ -713,6 +728,15 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        if (runtime::is_hyv3_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "HYV3", kMaximumConcurrency);
+            auto instance = std::make_unique<runtime::Hyv3Core>(options, device, load, model_metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model = driver_model_description();
+            sampling_defaults = instance->frontend().sampling_defaults();
+            core = std::move(instance);
+            return;
+        }
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
@@ -1006,7 +1030,13 @@ public:
     }
 
     // The model's frontend and prompt capacity, whichever family it is.
+    [[nodiscard]] const runtime::Hyv3Core* hyv3() const noexcept {
+        const auto* value = std::get_if<std::unique_ptr<runtime::Hyv3Core>>(&core);
+        return value ? value->get() : nullptr;
+    }
+
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
+        if (const auto* target = hyv3()) { return target->frontend(); }
         return gemma      ? gemma->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
@@ -1017,6 +1047,7 @@ public:
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
+        if (hyv3()) { return options.max_context; }
         return gemma      ? gemma->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
@@ -1296,6 +1327,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
         [&](auto& core) -> std::vector<float> {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Hyv3Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Qwen4ExpCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
@@ -1571,7 +1603,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
 
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
+    if (impl_->options.purpose != EnginePurpose::Generation || impl_->hyv3()) { return false; }
     if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
         impl_->inkling) {
         return true;
@@ -1581,6 +1613,7 @@ bool Engine::runs_branches() const {
 
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->hyv3()) { return false; }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
         impl_->flint || impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return false;
@@ -1631,6 +1664,9 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
+    if (const auto* target = impl_->hyv3()) {
+        return target->concurrent_output_budget(prompt.impl_->summary.prompt_tokens);
+    }
     if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
         impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.

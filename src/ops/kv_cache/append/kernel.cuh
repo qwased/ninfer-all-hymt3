@@ -71,43 +71,45 @@ kv_cache_append_full_fp8_row(const __nv_bfloat16* __restrict__ k,
 }
 
 template <typename Geometry, typename Metadata, typename Input = __nv_bfloat16,
-          typename Stored = __nv_bfloat16>
+          typename Stored = __nv_bfloat16, int HeadDim = kKVCacheAppendFullHeadDim>
 __global__ void
 kv_cache_append_full_16bit_kernel(const Input* __restrict__ k, const Input* __restrict__ v,
                                   const std::int32_t* __restrict__ positions, Metadata metadata,
                                   Stored* __restrict__ cache_k, Stored* __restrict__ cache_v,
                                   std::int32_t width) {
     paged_kv_select_sequence(k, v, positions, metadata, width,
-                             Geometry::KVHeads * kKVCacheAppendFullHeadDim);
+                             Geometry::KVHeads * HeadDim);
     constexpr int VecElems = 8;
     const int tokens       = metadata.valid_tokens(width);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t n   = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
-                           (kKVCacheAppendFullHeadDim / VecElems);
+                           (HeadDim / VecElems);
     if (idx >= n) return;
 
-    const int vec      = static_cast<int>(idx % (kKVCacheAppendFullHeadDim / VecElems));
-    const int tmp      = static_cast<int>(idx / (kKVCacheAppendFullHeadDim / VecElems));
+    const int vec      = static_cast<int>(idx % (HeadDim / VecElems));
+    const int tmp      = static_cast<int>(idx / (HeadDim / VecElems));
     const int kv_head  = tmp % Geometry::KVHeads;
     const int token    = tmp / Geometry::KVHeads;
     const int d        = vec * VecElems;
     const int position = positions[0] + token;
-    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    // A D128 row takes half a warp. Each half may address a different page.
+    constexpr int RowLanes = HeadDim / VecElems;
+    const int lane = static_cast<int>(threadIdx.x) & (RowLanes - 1);
     const std::int32_t* block_table = metadata.block_table();
     int physical_page               = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
     const std::int64_t src_off =
-        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(kKVCacheAppendFullHeadDim) *
+        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(HeadDim) *
                                            (kv_head + Geometry::KVHeads * token);
     int4 k_value{}, v_value{};
     if constexpr (!std::is_same_v<Stored, __half>) {
         k_value = load_vec<int4>(&k[src_off]);
         v_value = load_vec<int4>(&v[src_off]);
     }
-    physical_page      = __shfl_sync(0xffffffffu, physical_page, 0);
+    physical_page      = __shfl_sync(0xffffffffu, physical_page, 0, RowLanes);
     physical_page = metadata.local_page(physical_page);
     if (physical_page < 0) return; // another rank's page (a position-split cache)
     const std::int64_t cache_off =
-        paged_kv_element_offset<kKVCacheAppendFullHeadDim, Geometry::KVHeads>(
+        paged_kv_element_offset<HeadDim, Geometry::KVHeads>(
             physical_page, kv_head, position & kPagedKVPageMask, d);
     if constexpr (std::is_same_v<Stored, __half>) {
         static_assert(std::is_same_v<Input, float>);
@@ -290,6 +292,84 @@ __launch_bounds__(256) __global__
                 scale_v[kv_cache_int8_quant_scale_index(page, kv_head, group, page_off,
                                                         Geometry::KVHeads)] = v_quant.scale;
             }
+        }
+    }
+}
+
+// HYV3's full-attention cache has D128 heads while retaining the INT8-G64 storage contract.
+// Keep this route separate from the established D256 writer: the normalized H128 transform and
+// two group scales are part of the stored representation.
+template <typename Geometry, typename Metadata>
+__launch_bounds__(256) __global__ void
+kv_cache_append_int8_d128_kernel(const __nv_bfloat16* __restrict__ k,
+                                 const __nv_bfloat16* __restrict__ v,
+                                 const std::int32_t* __restrict__ positions, Metadata metadata,
+                                 std::int8_t* __restrict__ cache_k,
+                                 std::int8_t* __restrict__ cache_v,
+                                 __half* __restrict__ scale_k, __half* __restrict__ scale_v,
+                                 std::int32_t width) {
+    paged_kv_select_sequence(k, v, positions, metadata, width,
+                             Geometry::KVHeads * kKVCacheInt8D128HeadDim);
+    constexpr int Warps = 8;
+    constexpr unsigned FullMask = 0xffffffffu;
+    const int tokens = metadata.valid_tokens(width);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int unit = static_cast<int>(blockIdx.x) * Warps + warp;
+    if (unit >= tokens * Geometry::KVHeads) return;
+
+    const int kv_head = unit % Geometry::KVHeads;
+    const int token = unit / Geometry::KVHeads;
+    const int position = positions[0] + token;
+    const std::int32_t* block_table = metadata.block_table();
+    int page = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
+    page = __shfl_sync(FullMask, page, 0);
+    page = metadata.local_page(page);
+    if (page < 0) return;
+    const int page_off = position & kPagedKVPageMask;
+
+    float key[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int d = lane + 32 * r;
+        const auto src = static_cast<std::int64_t>(d) +
+                         static_cast<std::int64_t>(kKVCacheInt8D128HeadDim) *
+                             (kv_head + Geometry::KVHeads * token);
+        key[r] = __bfloat162float(k[src]);
+    }
+    normalized_hadamard_d128_inplace(key, lane);
+
+#pragma unroll
+    for (int group = 0; group < kKVCacheInt8D128Groups; ++group) {
+        const int d0 = group * kKVCacheInt8Group + lane;
+        const float k0 = key[group * 2];
+        const float k1 = key[group * 2 + 1];
+        const auto quant = kv_cache_int8_quant_params(
+            warp_max(fmaxf(fabsf(k0), fabsf(k1)), FullMask));
+        const auto code0 = kv_cache_int8_quant_code(k0, quant.inverse_scale);
+        const auto code1 = kv_cache_int8_quant_code(k1, quant.inverse_scale);
+        const auto base = kv_cache_int8_d128_code_index(page, kv_head, group * 64, page_off,
+                                                        Geometry::KVHeads);
+        cache_k[base + lane] = code0;
+        cache_k[base + lane + 32] = code1;
+
+        const auto vsrc0 = static_cast<std::int64_t>(d0) +
+                           static_cast<std::int64_t>(kKVCacheInt8D128HeadDim) *
+                               (kv_head + Geometry::KVHeads * token);
+        const auto vsrc1 = vsrc0 + 32;
+        const float v0 = __bfloat162float(v[vsrc0]);
+        const float v1 = __bfloat162float(v[vsrc1]);
+        const auto vquant = kv_cache_int8_quant_params(
+            warp_max(fmaxf(fabsf(v0), fabsf(v1)), FullMask));
+        const auto vbase = kv_cache_int8_d128_code_index(page, kv_head, group * 64, page_off,
+                                                         Geometry::KVHeads);
+        cache_v[vbase + lane] = kv_cache_int8_quant_code(v0, vquant.inverse_scale);
+        cache_v[vbase + lane + 32] = kv_cache_int8_quant_code(v1, vquant.inverse_scale);
+        if (lane == 0) {
+            scale_k[kv_cache_int8_d128_scale_index(page, kv_head, group, page_off,
+                                                   Geometry::KVHeads)] = quant.scale;
+            scale_v[kv_cache_int8_d128_scale_index(page, kv_head, group, page_off,
+                                                   Geometry::KVHeads)] = vquant.scale;
         }
     }
 }

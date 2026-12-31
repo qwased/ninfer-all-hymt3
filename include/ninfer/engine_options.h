@@ -612,6 +612,11 @@ struct EngineOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    // HYV3 only: KV pages held for the shared 64-token prefix cache, rounded up from this many
+    // MiB (at least one page). An explicit KV capacity includes these pages; automatic sizing adds
+    // them to the active capacity. The pages left active must hold one complete max-context
+    // sequence. Zero disables the cache and keeps the pre-P5 behavior.
+    std::uint32_t hyv3_prefix_cache_mib = 0;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest

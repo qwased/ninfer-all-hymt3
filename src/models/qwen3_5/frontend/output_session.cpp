@@ -758,9 +758,9 @@ public:
                 state.inkling_block = fi::InklingBlock::Call;
             }
         } else if (hy4 && tool_call_output_ != nullptr) {
-            hy4_tools.emplace(tool_call_output_);
-            tool_guard = ToolCallGuard{.open_tag              = fi::kHy4CallsOpen,
-                                       .close_tag             = fi::kHy4CallsClose,
+            hy4_tools.emplace(tool_call_output_, hy4->hyv3);
+            tool_guard = ToolCallGuard{.open_tag              = hy4->calls_begin(),
+                                       .close_tag             = hy4->calls_end(),
                                        .respect_markdown_code = false};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;

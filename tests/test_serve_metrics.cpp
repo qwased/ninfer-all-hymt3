@@ -115,6 +115,16 @@ int main() {
                           values.at("ninfer:bad_words_rewind_seconds_total") == 0.5,
                       "banned-word rewinds, dropped tokens and their delay accumulate");
     const auto at = [&](const char* series) { return values.at(series); };
+    auto active = sample;
+    active.stats.active_kv = ninfer::RuntimeStats::ActiveKv{123, 234, 4, 513};
+    const auto peaks = samples(metrics.render(capacity, active));
+    failures += check(!values.contains("ninfer:active_kv_tokens") &&
+                          peaks.at("ninfer:active_kv_tokens") == 123 &&
+                          peaks.at("ninfer:peak_active_kv_tokens") == 234 &&
+                          peaks.at("ninfer:peak_active_requests") == 4 &&
+                          peaks.at("ninfer:peak_occupied_kv_pages") == 513 &&
+                          peaks.at("llamacpp:kv_cache_tokens") == 32768,
+                      "logical active lengths and peaks are independent of page claims");
     failures += check(at("ninfer:context_selections_total{source=\"root\"}") == 3.0 &&
                           at("ninfer:context_selections_total"
                              "{source=\"private_endpoint\"}") == 9.0 &&

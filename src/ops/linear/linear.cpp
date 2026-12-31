@@ -248,7 +248,7 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 }
 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const void* vector_input) {
     std::vector<detail::Bf16VectorProduct> vectors;
     std::vector<detail::Q8RowsProduct> q8_rows;
     // The GGUF problems without an input gather, grouped by block type and by whether their rows
@@ -305,7 +305,23 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         }
         dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
     }
-    for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    for (const auto& group : gguf) {
+        const void* group_input = vector_input;
+        if (group_input != nullptr) {
+            const auto form = gguf_vector_input(*group.front().weight, x.ne[1]);
+            if (form == GgufVectorInput::None) {
+                group_input = nullptr;
+            } else {
+                for (const auto& child : group) {
+                    if (gguf_vector_input(*child.weight, x.ne[1]) != form) {
+                        group_input = nullptr;
+                        break;
+                    }
+                }
+            }
+        }
+        detail::gguf_project(x, group, workspace, stream, group_input);
+    }
     if (q8_rows.size() == 1 && q8_rows.front().out->ne[0] == q8_rows.front().weight->n) {
         dispatch_linear(x, *q8_rows.front().weight, *q8_rows.front().out, LinearPolicy::A16Only,
                         &workspace, stream);

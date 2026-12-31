@@ -133,6 +133,14 @@ constexpr std::string_view kDeepSeekSplitPatterns[] = {
     "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
 };
 
+// HYV3 uses the same number and CJK spans as Flint, but its release spells the CJK range as
+// literal Unicode endpoints and its third split is DeepSeek's ASCII-prefix/letter pattern.
+constexpr std::string_view kHyv3SplitPatterns[] = {
+    kFlintSplitPatterns[0],
+    "[一-龥぀-ゟ゠-ヿ]+",
+    kDeepSeekSplitPatterns[2],
+};
+
 // o200k_base's one split (Inkling 2): Flint's words, then digits in groups of up to three, then
 // runs of anything but whitespace, letters and numbers.
 constexpr std::string_view kO200kSplitPattern =
@@ -192,9 +200,11 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
                 }
                 return true;
             };
+            const bool hyv3 = all(kHyv3SplitPatterns);
             const bool deepseek = all(kDeepSeekSplitPatterns);
-            require(deepseek || all(kFlintSplitPatterns), "pre_tokenizer.Split");
-            pipeline.split = deepseek ? ByteLevelSplit::DeepSeek : ByteLevelSplit::Flint;
+            require(hyv3 || deepseek || all(kFlintSplitPatterns), "pre_tokenizer.Split");
+            pipeline.split = hyv3 ? ByteLevelSplit::Hyv3
+                                  : deepseek ? ByteLevelSplit::DeepSeek : ByteLevelSplit::Flint;
         }
         require(type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
                     bytes.value("use_regex", Json(true)) == false,
@@ -1134,22 +1144,23 @@ bool append_merged_nodes(std::vector<int>& ids, std::vector<BpeNode>& nodes,
     return true;
 }
 
-bool append_long_word(std::vector<int>& ids, std::string_view word,
-                      const BpeMergeTable& merge_rules, const std::array<int, 256>& byte_token_ids,
-                      std::size_t max_tokens, std::vector<std::size_t>* token_ends,
-                      std::size_t offset) {
-    std::vector<BpeNode> nodes(word.size());
+bool append_byte_nodes(std::vector<int>& ids, std::string_view word,
+                       const BpeMergeTable& merge_rules, const std::array<int, 256>& byte_token_ids,
+                       std::size_t max_tokens, std::vector<std::size_t>* token_ends,
+                       std::size_t offset, bool omit_cr) {
+    std::vector<BpeNode> nodes;
+    nodes.reserve(word.size());
     for (std::size_t index = 0; index < word.size(); ++index) {
         const unsigned char byte = static_cast<unsigned char>(word[index]);
         const int symbol         = byte_token_ids[byte];
         if (symbol < 0) {
+            if (omit_cr && byte == '\r') { continue; }
             throw std::invalid_argument(
                 "Tokenizer::encode produced byte symbol outside vocabulary");
         }
-        nodes[index] = BpeNode{.symbol   = symbol,
-                               .previous = index == 0 ? -1 : static_cast<int>(index - 1),
-                               .next = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
-                               .end  = index + 1};
+        const int next = static_cast<int>(nodes.size());
+        if (!nodes.empty()) { nodes.back().next = next; }
+        nodes.push_back(BpeNode{.symbol = symbol, .previous = next - 1, .end = index + 1});
     }
 
     return append_merged_nodes(ids, nodes, merge_rules, max_tokens, token_ends, offset);
@@ -1178,17 +1189,21 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                                ? byte_token_ids[static_cast<unsigned char>(word.front())]
                            : whole_words != nullptr ? whole_words->find(word)
                                                     : -1;
+        // HYV3 has no CR symbol, unknown token or byte fallback. Its BPE drops CR *after*
+        // splitting, so A\rB stays two words and punctuation can still merge with the LF.
+        const bool omit_cr = split == ByteLevelSplit::Hyv3 && byte_token_ids['\r'] < 0 &&
+                             word.find('\r') != std::string_view::npos;
         if (single >= 0) {
             ids.push_back(single);
             if (token_ends != nullptr) { token_ends->push_back(offset + end); }
             if (ids.size() == max_tokens) { return false; }
-        } else if (word.size() <= kShortWordBytes) {
+        } else if (!omit_cr && word.size() <= kShortWordBytes) {
             if (!append_short_word(ids, word, merge_rules, byte_token_ids, max_tokens, token_ends,
                                    offset + begin)) {
                 return false;
             }
-        } else if (!append_long_word(ids, word, merge_rules, byte_token_ids, max_tokens, token_ends,
-                                     offset + begin)) {
+        } else if (!append_byte_nodes(ids, word, merge_rules, byte_token_ids, max_tokens, token_ends,
+                                      offset + begin, omit_cr)) {
             return false;
         }
         if (word_ends != nullptr) {
@@ -1724,9 +1739,12 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     added_tokens_ =
         load_added_tokens(root, tokenizer_label, decoded_token_bytes_, vocab_metadata.occupied_ids,
                           vocab_metadata.token_to_id, nfc_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
-                               added_tokens_, nfc_);
+    // The HYV3 release stores its complete added-token set in tokenizer.json.
+    if (split_ != ByteLevelSplit::Hyv3 || tokenizer_config.contains("added_tokens_decoder")) {
+        merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
+                                   vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
+                                   added_tokens_, nfc_);
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) { index_added_token(index); }
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());

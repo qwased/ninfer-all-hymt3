@@ -2324,6 +2324,122 @@ int batched_append_tests() {
     return failures;
 }
 
+// HYV3's D128 G64 plane is separate from the established D256 profile. This oracle starts
+// with public BF16 rows, computes normalized H128 in FP64, then independently rounds the
+// represented FP16 group scales and exact INT8 codes. Both append overloads exercise nontrivial
+// table rows, page crossings, a zero-valued row, and a masked row.
+int d128_int8_append_tests() {
+    constexpr int D = 128, H = 2, W = 3, B = 3, P = 64, Logical = 3, Physical = 6;
+    const std::array<int, B> valid{3, 2, 0};
+    const std::array<int, B> rows{1, 0, 1};
+    const std::array<int, B> starts{63, 127, 191};
+    std::array<std::int32_t, Logical * B> tables{};
+    for (int row = 0; row < B; ++row)
+        for (int logical = 0; logical < Logical; ++logical)
+            tables[static_cast<std::size_t>(logical + Logical * row)] = (row + logical * 2) % Physical;
+    std::vector<std::int32_t> positions(W * B);
+    for (int b = 0; b < B; ++b)
+        for (int t = 0; t < W; ++t) positions[static_cast<std::size_t>(t + W * b)] = starts[b] + t;
+
+    const auto input_index = [](int d, int h, int t, int b) {
+        return static_cast<std::size_t>(d) + D * (static_cast<std::size_t>(h) + H * (static_cast<std::size_t>(t) + W * static_cast<std::size_t>(b)));
+    };
+    const std::size_t input_count = static_cast<std::size_t>(D) * H * W * B;
+    std::vector<std::uint16_t> input_k(input_count), input_v(input_count);
+    for (int b = 0; b < B; ++b) for (int t = 0; t < W; ++t) for (int h = 0; h < H; ++h) for (int d = 0; d < D; ++d) {
+        const float k = b == 0 && t == 1 ? 0.0f : static_cast<float>(((d * 13 + h * 7 + t * 5 + b * 3) % 61) - 30) / 16.0f;
+        const float v = b == 0 && t == 1 ? 0.0f : static_cast<float>(((d * 11 + h * 9 + t * 3 + b * 5) % 73) - 36) / 16.0f;
+        input_k[input_index(d,h,t,b)] = f32_to_bf16(k);
+        input_v[input_index(d,h,t,b)] = f32_to_bf16(v);
+    }
+
+    const std::size_t code_count = static_cast<std::size_t>(D) * P * H * Physical;
+    const std::size_t scale_count = static_cast<std::size_t>(2) * P * H * Physical;
+    const auto code_index = [](int d, int h, int position, int page) {
+        return static_cast<std::size_t>(d) + D * (static_cast<std::size_t>(position % P) + P * (static_cast<std::size_t>(h) + H * static_cast<std::size_t>(page)));
+    };
+    const auto scale_index = [](int g, int h, int position, int page) {
+        return static_cast<std::size_t>(g) + 2 * (static_cast<std::size_t>(position % P) + P * (static_cast<std::size_t>(h) + H * static_cast<std::size_t>(page)));
+    };
+    std::vector<std::int8_t> expected_k(code_count, 0x55), expected_v(code_count, 0x2a);
+    std::vector<std::uint16_t> expected_ks(scale_count, 0x3555), expected_vs(scale_count, 0x2aaa);
+    for (int b = 0; b < B; ++b) for (int t = 0; t < valid[b]; ++t) {
+        const int position = starts[b] + t;
+        const int page = tables[static_cast<std::size_t>(position / P + Logical * rows[b])];
+        for (int h = 0; h < H; ++h) {
+            std::array<double, D> key{}, value{};
+            for (int d = 0; d < D; ++d) {
+                key[static_cast<std::size_t>(d)] = bf16_to_f32(input_k[input_index(d,h,t,b)]);
+                value[static_cast<std::size_t>(d)] = bf16_to_f32(input_v[input_index(d,h,t,b)]);
+            }
+            const auto transform = [](std::array<double, D>& x) {
+                for (int stride = 1; stride <= 16; stride <<= 1) for (int r = 0; r < 4; ++r) for (int lane = 0; lane < 32; ++lane) {
+                    if ((lane & stride) == 0) { const int lo = lane + 32*r, hi = lo + stride; const double a=x[lo], c=x[hi]; x[lo]=a+c; x[hi]=a-c; }
+                }
+                for (int span = 1; span < 4; span <<= 1) for (int base = 0; base < 4; base += 2*span) for (int lane = 0; lane < 32; ++lane) for (int off = 0; off < span; ++off) {
+                    const int lo=lane+32*(base+off), hi=lane+32*(base+off+span); const double a=x[lo], c=x[hi]; x[lo]=a+c; x[hi]=a-c;
+                }
+                for (double& e : x) e /= std::sqrt(128.0);
+            };
+            transform(key);
+            for (int group = 0; group < 2; ++group) {
+                float ka=0.0f, va=0.0f;
+                for (int i=0; i<64; ++i) { ka=std::max(ka,std::abs(static_cast<float>(key[group*64+i]))); va=std::max(va,std::abs(static_cast<float>(value[group*64+i]))); }
+                const auto ksi=scale_index(group,h,position,page), vsi=scale_index(group,h,position,page);
+                expected_ks[ksi]=f32_to_f16_bits(ka/127.0f); expected_vs[vsi]=f32_to_f16_bits(va/127.0f);
+                const float ks=f16_bits_to_f32(expected_ks[ksi]), vs=f16_bits_to_f32(expected_vs[vsi]);
+                const float ki=ks==0.0f?0.0f:1.0f/ks, vi=vs==0.0f?0.0f:1.0f/vs;
+                for (int i=0; i<64; ++i) {
+                    const int d=group*64+i;
+                    const int kc=ks==0.0f?0:std::clamp(round_even_to_i32(static_cast<float>(key[d])*ki),-127,127);
+                    const int vc=vs==0.0f?0:std::clamp(round_even_to_i32(static_cast<float>(value[d])*vi),-127,127);
+                    expected_k[code_index(d,h,position,page)]=static_cast<std::int8_t>(kc);
+                    expected_v[code_index(d,h,position,page)]=static_cast<std::int8_t>(vc);
+                }
+            }
+        }
+    }
+
+    DeviceBuffer dk=to_device(input_k), dv=to_device(input_v), dp=to_device(positions),
+        dt=to_device(std::vector<std::int32_t>(tables.begin(),tables.end())),
+        dc=to_device(std::vector<std::int32_t>(valid.begin(),valid.end())), dr=to_device(std::vector<std::int32_t>(rows.begin(),rows.end()));
+    GuardedDeviceBuffer bk(code_count),bv(code_count),bks(scale_count*2),bvs(scale_count*2),
+        sk(code_count),sv(code_count),sks(scale_count*2),svs(scale_count*2);
+    const std::vector<std::int8_t> initial_k(code_count,0x55), initial_v(code_count,0x2a);
+    const std::vector<std::uint16_t> initial_s(scale_count,0x3555), initial_vs(scale_count,0x2aaa);
+    const auto init=[&](GuardedDeviceBuffer& k,GuardedDeviceBuffer& v,GuardedDeviceBuffer& ks,GuardedDeviceBuffer& vs) {
+        k.copy_from_host(initial_k.data(),code_count); v.copy_from_host(initial_v.data(),code_count);
+        ks.copy_from_host(initial_s.data(),scale_count*2); vs.copy_from_host(initial_vs.data(),scale_count*2);
+    };
+    init(bk,bv,bks,bvs); init(sk,sv,sks,svs);
+    PagedKVBatchLayerView batch{
+        .k_pages=Tensor(bk.data(),DType::I8,{D,P,H,Physical}), .v_pages=Tensor(bv.data(),DType::I8,{D,P,H,Physical}),
+        .k_scale_pages=Tensor(bks.data(),DType::FP16,{2,P,H,Physical}), .v_scale_pages=Tensor(bvs.data(),DType::FP16,{2,P,H,Physical}),
+        .block_tables=Tensor(dt.p,DType::I32,{Logical,B}), .head_dim=D,.num_kv_heads=H,.storage=KvCacheStorage::Int8Group64};
+    ops::kv_cache_append(Tensor(dk.p,DType::BF16,{D,H,W,B}),Tensor(dv.p,DType::BF16,{D,H,W,B}),Tensor(dp.p,DType::I32,{W,B}),
+        Tensor(dc.p,DType::I32,{B}),Tensor(dr.p,DType::I32,{B}),batch,nullptr);
+    for (int b=0; b<B; ++b) if (valid[b]>0) {
+        PagedKVLayerView direct{
+            .k_pages=Tensor(sk.data(),DType::I8,{D,P,H,Physical}), .v_pages=Tensor(sv.data(),DType::I8,{D,P,H,Physical}),
+            .k_scale_pages=Tensor(sks.data(),DType::FP16,{2,P,H,Physical}), .v_scale_pages=Tensor(svs.data(),DType::FP16,{2,P,H,Physical}),
+            .block_table=Tensor(static_cast<std::int32_t*>(dt.p)+Logical*rows[b],DType::I32,{Logical}),.head_dim=D,.num_kv_heads=H,.storage=KvCacheStorage::Int8Group64};
+        const std::size_t offset=static_cast<std::size_t>(D)*H*W*b;
+        ops::kv_cache_append(Tensor(static_cast<std::uint16_t*>(dk.p)+offset,DType::BF16,{D,H,valid[b]}),Tensor(static_cast<std::uint16_t*>(dv.p)+offset,DType::BF16,{D,H,valid[b]}),
+            Tensor(static_cast<std::int32_t*>(dp.p)+W*b,DType::I32,{valid[b]}),direct,nullptr);
+    }
+    cuda_synchronize();
+    int failures=0;
+    const auto verify=[&](const char* label,GuardedDeviceBuffer& k,GuardedDeviceBuffer& v,GuardedDeviceBuffer& ks,GuardedDeviceBuffer& vs) {
+        failures+=verify_exact((std::string(label)+" K codes").c_str(),from_device<std::int8_t>(k.data(),code_count),expected_k);
+        failures+=verify_exact((std::string(label)+" V codes").c_str(),from_device<std::int8_t>(v.data(),code_count),expected_v);
+        failures+=verify_exact((std::string(label)+" K scales").c_str(),from_device<std::uint16_t>(ks.data(),scale_count),expected_ks);
+        failures+=verify_exact((std::string(label)+" V scales").c_str(),from_device<std::uint16_t>(vs.data(),scale_count),expected_vs);
+        failures+=k.verify_guards(label); failures+=v.verify_guards(label); failures+=ks.verify_guards(label); failures+=vs.verify_guards(label);
+    };
+    verify("D128 batched append",bk,bv,bks,bvs); verify("D128 direct append",sk,sv,sks,svs);
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2427,6 +2543,7 @@ int main(int argc, char** argv) {
     failures += cyclic_decode_batch_case(kDFlash2Window);
     failures += cyclic_variable_prefix_tests();
     failures += batched_append_tests();
+    failures += d128_int8_append_tests();
 
     if (failures != 0) {
         std::cerr << "kv_cache_append failures=" << failures << '\n';

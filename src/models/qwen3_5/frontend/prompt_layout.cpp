@@ -36,6 +36,11 @@ constexpr RoleMarker kFlintRoles[] = {{"<|system|>", ChatRole::System},
 constexpr RoleMarker kDeepSeekRoles[]   = {{"<｜System｜>", ChatRole::System},
                                            {"<｜User｜>", ChatRole::User},
                                            {"<｜Assistant｜>", ChatRole::Assistant}};
+// HYV3 folds every instruction into the BOS preamble. Tool responses form their own block.
+constexpr RoleMarker kHyv3Roles[] = {{"<｜hy_begin▁of▁sentence｜>", ChatRole::System},
+                                     {"<｜hy_User｜>", ChatRole::User},
+                                     {"<｜hy_Assistant｜>", ChatRole::Assistant},
+                                     {"<tool_responses>", ChatRole::Tool}};
 // Inkling 2 writes each part of a message as its own block under the message's role marker.
 constexpr RoleMarker kInklingRoles[]    = {{"<|message_system|>", ChatRole::System},
                                            {"<|message_user|>", ChatRole::User},
@@ -179,6 +184,9 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         }
         if (find_role(output, kDeepSeekRoles, 0, role_at) != nullptr) {
             return inspect_marker_layout(output, media, kDeepSeekRoles, kDeepSeekImage);
+        }
+        if (find_role(output, kHyv3Roles, 0, role_at) != nullptr) {
+            return inspect_marker_layout(output, media, kHyv3Roles, {});
         }
     }
     PromptLayout result;

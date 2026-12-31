@@ -199,7 +199,8 @@ std::string usage_text(const char* argv0) {
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
            "                                (default 1024; 4096 for native MoE experts\n"
            "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
+           "                                DeepSeek-V4.1, up to 2048 for HYV3). With\n"
+           "                                an int8 or rk* KV cache\n"
            "                                a Qwen3.5-core model runs the nearby multiple\n"
            "                                of 128 that best fills the GPU's attention\n"
            "                                waves (up to 256 more)\n" +
@@ -240,6 +241,7 @@ std::string usage_text(const char* argv0) {
            "  --no-cuda-graph               decode without CUDA Graphs\n"
            "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
            "                                Windows and WSL2, which decode eagerly by default\n"
+           "                                HYV3 uses graphs only with device experts\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -258,7 +260,7 @@ std::string usage_text(const char* argv0) {
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
+           "                                Inkling 2 (its default). HYV3 uses bf16 or int8\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"

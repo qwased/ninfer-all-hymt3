@@ -5,7 +5,7 @@
 
 namespace ninfer::ops {
 
-// The head dimension of every causal attention geometry.
+// The head dimension of the D256 causal attention routes.
 inline constexpr int kCausalHeadDim = 256;
 
 // A causal attention geometry fixes the query heads per KV head (GroupSize) and the small-T split
@@ -27,6 +27,12 @@ struct CausalAttentionGeometry {
 
 using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
+using CausalD128H32Kv4 = CausalAttentionGeometry<8, 4, 1>;
+
+[[nodiscard]] constexpr bool causal_d128_geometry_supported(std::int32_t query_heads,
+                                                            std::int32_t kv_heads) {
+    return kv_heads > 0 && query_heads == 8 * kv_heads && kv_heads <= 4;
+}
 
 // Whether `query_heads` over `kv_heads` is one of those geometries or a run of its KV heads.
 [[nodiscard]] constexpr bool causal_attention_geometry_supported(std::int32_t query_heads,

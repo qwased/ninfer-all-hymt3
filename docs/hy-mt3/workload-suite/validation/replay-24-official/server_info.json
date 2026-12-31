@@ -1,0 +1,106 @@
+{
+  "props": {
+    "build_info": "ninfer 2026-12-14.1+2026-12-14.1-16-gc11ae0d45-dirty (nvcc 13.3.33, 120a)",
+    "cors_proxy_enabled": false,
+    "default_generation_settings": {
+      "n_ctx": 20480,
+      "params": {
+        "frequency_penalty": 0.0,
+        "max_tokens": 1024,
+        "min_p": 0.0,
+        "n_predict": 1024,
+        "presence_penalty": 0.0,
+        "seed": -1,
+        "temperature": 0.699999988079071,
+        "top_k": 64,
+        "top_p": 1.0
+      },
+      "speculative": false
+    },
+    "endpoint_metrics": true,
+    "endpoint_props": true,
+    "endpoint_slots": true,
+    "is_sleeping": false,
+    "modalities": {
+      "audio": false,
+      "vision": false
+    },
+    "model_alias": "hy-mt3-30b-a3b",
+    "model_path": "<repo>\\models\\hyv3\\validated\\Hy-MT3-30B-A3B-IQ2.ninfer",
+    "total_slots": 12
+  },
+  "models": {
+    "data": [
+      {
+        "architecture": {
+          "input_modalities": [
+            "text"
+          ],
+          "output_modalities": [
+            "text"
+          ]
+        },
+        "context_length": 20480,
+        "context_window": 20480,
+        "created": 1797381817,
+        "id": "hy-mt3-30b-a3b",
+        "max_model_len": 20480,
+        "meta": {
+          "ftype": "bf16+fp32+gguf_iq2_s+gguf_iq3_s+gguf_q4_k+gguf_q6_k+gguf_q8_0",
+          "n_ctx": 20480,
+          "n_ctx_train": 262144,
+          "n_embd": 2048,
+          "n_params": 30064725888,
+          "n_vocab": 120818,
+          "size": 13078707712
+        },
+        "modalities": {
+          "vision": false
+        },
+        "object": "model",
+        "owned_by": "ninfer",
+        "status": {
+          "args": [
+            "--max-context",
+            "20480",
+            "--max-concurrency",
+            "12",
+            "--kv-capacity",
+            "31232",
+            "--kv-dtype",
+            "int8",
+            "--expert-residency",
+            "device",
+            "--prefill-chunk",
+            "2048",
+            "--decode-rounds-per-prefill",
+            "1",
+            "--no-thinking",
+            "--default-max-tokens",
+            "1024",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "42607",
+            "--model-id",
+            "hy-mt3-30b-a3b",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "1.0",
+            "--top-k",
+            "64",
+            "--min-p",
+            "0.0",
+            "--presence-penalty",
+            "0.0",
+            "--frequency-penalty",
+            "0.0"
+          ],
+          "value": "loaded"
+        }
+      }
+    ],
+    "object": "list"
+  }
+}

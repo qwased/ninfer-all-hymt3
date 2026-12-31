@@ -9,19 +9,28 @@
 #include "core/qtype.h"
 #include "ops/common/device_tier.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/linear/bf16/bf16_vector.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+namespace ninfer::test {
+// Implemented by bf16_gemv_reference.cu: the production GEMV launch for the FP32 down shape.
+void launch_bf16_gemv_12_fp32_reference(const void* x, const void* weight, void* out,
+                                        std::int32_t n, std::int32_t k, cudaStream_t stream);
+}
 
 namespace {
 
@@ -32,6 +41,37 @@ using namespace ninfer::test::direct_bf16_weight;
 constexpr ReductionCriterion kA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 // An FP32 result keeps the FP32 accumulation unrounded: its reduction-order error only.
 constexpr ReductionCriterion kFp32Tolerance{1.0e-5, 1.0e-6, 2.0e-5};
+
+std::int64_t ulp_key(float value) {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    return (bits & 0x80000000u) ? std::int64_t(0x80000000u) - std::int64_t(bits)
+                                : std::int64_t(bits) + std::int64_t(0x80000000u);
+}
+
+void print_p1_stats(std::string_view label, const std::vector<float>& got,
+                    const std::vector<double>& ref) {
+    double squares = 0.0, reference_squares = 0.0, maximum_abs = 0.0, maximum_rel = 0.0;
+    std::int64_t maximum_ulp = 0;
+    std::size_t maximum_index = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double difference = double(got[i]) - ref[i];
+        squares += difference * difference;
+        reference_squares += ref[i] * ref[i];
+        const double absolute = std::fabs(difference);
+        if (absolute > maximum_abs) {
+            maximum_abs   = absolute;
+            maximum_index = i;
+        }
+        maximum_rel = std::max(maximum_rel, absolute / std::max(std::fabs(ref[i]), 1.0e-30));
+        maximum_ulp = std::max(maximum_ulp, std::llabs(ulp_key(got[i]) - ulp_key(float(ref[i]))));
+    }
+    std::printf("P1_STATS %.*s count=%zu rel_l2=%.17g max_abs=%.17g max_rel=%.17g max_ulp=%lld "
+                "max_index=%zu actual=%.9g reference=%.17g\n",
+                static_cast<int>(label.size()), label.data(), got.size(),
+                std::sqrt(squares / std::max(reference_squares, 1.0e-30)), maximum_abs, maximum_rel,
+                static_cast<long long>(maximum_ulp), maximum_index, got[maximum_index],
+                ref[maximum_index]);
+}
 
 std::vector<std::uint16_t> make_activation_bits(std::int32_t hidden, std::int32_t tokens) {
     std::vector<std::uint16_t> result(static_cast<std::size_t>(hidden) * tokens);
@@ -98,6 +138,27 @@ std::vector<std::int32_t> sampled_tokens(std::int32_t tokens) {
     result.erase(std::unique(result.begin(), result.end()), result.end());
     return result;
 }
+
+int verify_row_reuse_launches(std::uint64_t down, std::uint64_t pair, std::uint64_t bf16_down,
+                              std::string_view label) {
+    const std::uint64_t actual_down =
+        ops::detail::bf16_fp32_rows_launch_count(ops::detail::Bf16Fp32RowsKernel::Down);
+    const std::uint64_t actual_pair =
+        ops::detail::bf16_fp32_rows_launch_count(ops::detail::Bf16Fp32RowsKernel::Pair);
+    const std::uint64_t actual_bf16_down =
+        ops::detail::bf16_fp32_rows_launch_count(ops::detail::Bf16Fp32RowsKernel::Bf16Down);
+    if (actual_down == down && actual_pair == pair && actual_bf16_down == bf16_down) { return 0; }
+    std::cerr << label << ": rows launch witness down=" << actual_down << "/" << down
+              << " pair=" << actual_pair << "/" << pair << " bf16_down=" << actual_bf16_down
+              << "/" << bf16_down << " (actual/expected)\n";
+    return 1;
+}
+
+int verify_fp32_rows_launches(std::uint64_t down, std::uint64_t pair, std::string_view label) {
+    return verify_row_reuse_launches(down, pair, 0, label);
+}
+
+void reset_fp32_rows_launches() { ops::detail::reset_bf16_fp32_rows_launch_counts(); }
 
 int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay = false,
                          bool fp32 = false, bool eager_first = true) {
@@ -404,6 +465,9 @@ int run_gemv_column_identity() {
 // shape, an FP32 result and the widths past the GEMV form, eager and in a
 // captured graph.
 int run_linear_together() {
+    // Keep the pair route active throughout: only the two-FP32-product case at T=1..12 may
+    // advance its witness; every width past 12, mixed-dtype and product-count control must not.
+    const ops::DeviceRouteForce force("bf16_fp32_rows/12/768x2048", "rows");
     struct Problem {
         std::int32_t rows = 0;
         bool fp32         = false;
@@ -413,6 +477,13 @@ int run_linear_together() {
         std::vector<Problem> problems;
     };
     const std::vector<Case> cases = {
+        {2048, {{768, true}, {768, true}}},
+        {2048, {{768, true}, {768}}},
+        {2048, {{768, true}, {768, true}, {768, true}}},
+        {2048, {{6912}, {6912}}},
+        // HYV3's shared expert gate/up (768 x 2048, FP32 results, twelve columns) beside its
+        // dense layer's pair (6912 x 2048, BF16 result).
+        {2048, {{768, true}, {768, true}, {6912}}},
         // Flash-Next's Gated DeltaNet a and b and its indexer, odd row counts, an FP32 result.
         {2560, {{32}, {32}, {640}, {50}, {32, true}, {7}, {33}}},
         // A registered shape beside two that take the GEMV form.
@@ -429,6 +500,9 @@ int run_linear_together() {
                 std::make_unique<DeviceWeight>(make_patterned(problem.rows, c.k, seed++)));
             views.push_back(weights.back()->view());
         }
+        const bool exact_pair = c.k == 2048 && c.problems.size() == 2 &&
+                                c.problems[0].rows == 768 && c.problems[0].fp32 &&
+                                c.problems[1].rows == 768 && c.problems[1].fp32;
         for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 33}) {
             const auto bits    = make_activation_bits(c.k, tokens);
             DeviceBuffer input = to_device(bits);
@@ -465,7 +539,10 @@ int run_linear_together() {
             cuda_synchronize(context.stream);
             const std::string label =
                 "BF16 linear_together K=" + std::to_string(c.k) + " T=" + std::to_string(tokens);
+            const bool pair_launch =
+                exact_pair && tokens >= 1 && tokens <= 12 && !ops::current_device_pre_turing();
             for (const bool replay : {false, true}) {
+                reset_fp32_rows_launches();
                 for (auto& buffer : together) { buffer->fill(0xff); }
                 if (replay) {
                     DecodeGraphDefinition definition;
@@ -473,12 +550,17 @@ int run_linear_together() {
                     definition.capture(context.stream, [&] {
                         ops::linear_together(x, list, scratch, context.stream);
                     });
+                    failures += verify_fp32_rows_launches(0, pair_launch ? 1 : 0,
+                                                          label + " pair capture");
                     graph.instantiate(definition);
                     graph.launch(context.stream);
                 } else {
                     ops::linear_together(x, list, scratch, context.stream);
                 }
                 cuda_synchronize(context.stream);
+                failures += verify_fp32_rows_launches(0, pair_launch ? 1 : 0,
+                                                      label + (replay ? " pair replay"
+                                                                      : " pair eager"));
                 if (scratch.used() != 0) {
                     std::cerr << label << ": workspace scope mismatch\n";
                     ++failures;
@@ -601,6 +683,466 @@ int run_partial_rows() {
     return failures;
 }
 
+// The HYV3 shared expert's down projection at the exact reuse width: the production GEMV's bits
+// from the multi-row warp when its profile key selects it, the FP64 oracle over the whole output,
+// and the shapes that must stay on the old route (BF16 output, a legal 8-byte-aligned weight).
+int run_fp32_rows() {
+    int failures = 0;
+    DeviceWeight weight(make_patterned(2048, 768, 437U));
+    constexpr std::int32_t kTokens = 12;
+    if (!ops::device_route_schedule("bf16_fp32_rows/12/2048x768", kTokens).empty()) {
+        std::cerr << "BF16 FP32 rows: a profile is installed in the bare Op test\n";
+        ++failures;
+    }
+    {
+        // Every existing width and dtype control keeps its oracle, now with the down route active.
+        const ops::DeviceRouteForce force("bf16_fp32_rows/12/2048x768", "rows");
+        const std::vector<std::int32_t> widths = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                                                  12, 13, 14, 15, 16, 17, 63, 64, 65};
+        for (const std::int32_t tokens : widths) {
+            reset_fp32_rows_launches();
+            failures += run_bf16_linear_case(weight, tokens, false, true);
+            failures += verify_fp32_rows_launches(
+                tokens >= 1 && tokens <= 12 && !ops::current_device_pre_turing() ? 1 : 0, 0,
+                "BF16 FP32 rows down width T=" + std::to_string(tokens));
+        }
+        reset_fp32_rows_launches();
+        failures += run_bf16_linear_case(weight, kTokens, false, false);
+        failures += verify_fp32_rows_launches(0, 0, "BF16 rows down BF16 output control");
+    }
+    {
+        const auto bits    = make_activation_bits(768, kTokens);
+        DeviceBuffer input = to_device(bits);
+        Tensor x(input.p, DType::BF16, {768, kTokens});
+        GuardedDeviceBuffer expected(std::size_t(2048) * kTokens * 4);
+        expected.fill(0xcd);
+        // The former launch site: one warp per row, eight warps per block.
+        ninfer::test::launch_bf16_gemv_12_fp32_reference(
+            x.data, weight.view().qdata, expected.data(), 2048, 768, nullptr);
+        cuda_synchronize();
+        failures += expected.verify_guards("BF16 FP32 rows down reference");
+        const auto reference = from_device<std::uint8_t>(expected.data(), expected.bytes());
+        const auto compare   = [&](GuardedDeviceBuffer& got, std::string_view name) {
+            failures += got.verify_guards(std::string("BF16 FP32 rows down ") + std::string(name));
+            const auto actual_bytes = from_device<std::uint8_t>(got.data(), got.bytes());
+            if (actual_bytes != reference) {
+                std::size_t first = 0;
+                while (first < actual_bytes.size() && actual_bytes[first] == reference[first]) {
+                    ++first;
+                }
+                std::cerr << "BF16 FP32 rows down " << name
+                          << " differs from the production GEMV at byte " << first << '\n';
+                ++failures;
+            } else {
+                std::printf("P1_BITS BF16 FP32 rows down %.*s diffs=0\n",
+                            static_cast<int>(name.size()), name.data());
+            }
+        };
+        const auto run = [&](GuardedDeviceBuffer& got, bool replay, bool routed,
+                             std::string_view name) {
+            reset_fp32_rows_launches();
+            got.fill(0xcd);
+            Tensor out(got.data(), DType::FP32, {2048, kTokens});
+            DeviceArena workspace(256);
+            DeviceContext context;
+            const auto launch = [&] {
+                ops::linear(x, weight.view(), out, ops::LinearPolicy::A16Only, workspace,
+                            context.stream);
+            };
+            cuda_synchronize();
+            if (replay) {
+                DecodeGraphDefinition definition;
+                DecodeGraphExecutable graph;
+                definition.capture(context.stream, launch);
+                failures += verify_fp32_rows_launches(routed ? 1 : 0, 0,
+                                                      std::string(name) + " capture");
+                graph.instantiate(definition);
+                graph.launch(context.stream);
+            } else {
+                launch();
+            }
+            cuda_synchronize();
+            failures += verify_fp32_rows_launches(routed ? 1 : 0, 0,
+                                                  std::string(name) +
+                                                      (replay ? " replay" : " eager"));
+        };
+        GuardedDeviceBuffer got(std::size_t(2048) * kTokens * 4);
+        run(got, false, false, "compiled eager");
+        compare(got, "compiled eager");
+        run(got, true, false, "compiled graph");
+        compare(got, "compiled graph");
+        {
+            const ops::DeviceRouteForce force("bf16_fp32_rows/12/2048x768", "rows");
+            if (ops::device_route_schedule("bf16_fp32_rows/12/2048x768", kTokens) != "rows") {
+                std::cerr << "BF16 FP32 rows: the forced down route did not answer\n";
+                ++failures;
+            }
+            run(got, false, !ops::current_device_pre_turing(), "forced eager");
+            compare(got, "forced eager");
+            run(got, true, !ops::current_device_pre_turing(), "forced graph");
+            compare(got, "forced graph");
+
+            const auto actual       = from_device<float>(got.data(), std::size_t(2048) * kTokens);
+            const auto values        = materialize(bits);
+            std::vector<double> oracle_values;
+            for (std::int32_t t = 0; t < kTokens; ++t) {
+                const auto column =
+                    std::span<const float>(values).subspan(std::size_t(t) * 768, 768);
+                const auto row_values = oracle_all_rows(weight.host, column);
+                oracle_values.insert(oracle_values.end(), row_values.begin(), row_values.end());
+            }
+            print_p1_stats("BF16 FP32 rows down T=12", actual, oracle_values);
+            const std::vector<double> actual_values(actual.begin(), actual.end());
+            failures += verify_reduction("BF16 FP32 rows down T=12 full oracle", actual_values,
+                                         oracle_values, kFp32Tolerance);
+        }
+    }
+    {
+        // A legal 8-byte-aligned weight cannot take a 16-byte GEMV load; the original SIMT tile
+        // route must still produce the FP64 answer with the down route active.
+        const ops::DeviceRouteForce force("bf16_fp32_rows/12/2048x768", "rows");
+        const HostWeight host = make_patterned(2048, 768, 439U);
+        DeviceBuffer storage(host.bits.size() * sizeof(std::uint16_t) + 16);
+        cuda_check(cudaMemcpy(static_cast<std::byte*>(storage.p) + 8, host.bits.data(),
+                             host.bits.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice),
+                   "copy misaligned weight");
+        Weight misaligned = host.device_weight(static_cast<std::byte*>(storage.p) + 8);
+        if (reinterpret_cast<std::uintptr_t>(misaligned.qdata) % 16 != 8) {
+            std::cerr << "BF16 FP32 rows: unaligned-weight control is not 8-byte aligned\n";
+            ++failures;
+        }
+        constexpr std::int32_t kTokens = 12;
+        const auto bits                = make_activation_bits(768, kTokens);
+        const auto values              = materialize(bits);
+        DeviceBuffer input             = to_device(bits);
+        Tensor x(input.p, DType::BF16, {768, kTokens});
+        GuardedDeviceBuffer got(std::size_t(2048) * kTokens * 4);
+        got.fill(0xff);
+        Tensor out(got.data(), DType::FP32, {2048, kTokens});
+        DeviceArena workspace(256);
+        reset_fp32_rows_launches();
+        ops::linear(x, misaligned, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+        cuda_synchronize();
+        failures += verify_fp32_rows_launches(0, 0, "BF16 FP32 rows unaligned weight route");
+        failures += got.verify_guards("BF16 FP32 rows unaligned weight");
+        const auto actual = from_device<float>(got.data(), std::size_t(2048) * kTokens);
+        const std::vector<double> actual_values(actual.begin(), actual.end());
+        std::vector<double> expected_values;
+        for (std::int32_t t = 0; t < kTokens; ++t) {
+            const auto column = std::span<const float>(values).subspan(std::size_t(t) * 768, 768);
+            for (std::int32_t row = 0; row < 2048; ++row) {
+                expected_values.push_back(dot_fp64(host, row, column));
+            }
+        }
+        failures += verify_reduction("BF16 FP32 rows unaligned weight", actual_values,
+                                     expected_values, kFp32Tolerance);
+    }
+    return failures;
+}
+
+// The HYV3 shared expert's gate/up pair: with its profile key forced to `rows`, one launch over
+// both FP32 projections keeps the bytes of the two separate GEMV calls; without the key the
+// together launch keeps its old route.
+int run_fp32_rows_pair_routes() {
+    int failures = 0;
+    constexpr std::int32_t kTokens = 12;
+    DeviceWeight gate(make_patterned(768, 2048, 445U));
+    DeviceWeight up(make_patterned(768, 2048, 447U));
+    const Weight gate_view = gate.view(), up_view = up.view();
+    const auto bits    = make_activation_bits(2048, kTokens);
+    DeviceBuffer input = to_device(bits);
+    Tensor x(input.p, DType::BF16, {2048, kTokens});
+    if (!ops::device_route_schedule("bf16_fp32_rows/12/768x2048", kTokens).empty()) {
+        std::cerr << "BF16 FP32 rows pair: a profile is installed in the bare Op test\n";
+        ++failures;
+    }
+    const std::size_t capacity = std::max<std::size_t>(
+        256, ops::linear_workspace_capacity_bytes(QType::BF16, 768, 2048,
+                                                  ops::LinearPolicy::A16Only, kTokens, kTokens));
+    GuardedDeviceBuffer ref_gate(std::size_t(768) * kTokens * 4);
+    GuardedDeviceBuffer ref_up(std::size_t(768) * kTokens * 4);
+    GuardedDeviceBuffer got_gate(std::size_t(768) * kTokens * 4);
+    GuardedDeviceBuffer got_up(std::size_t(768) * kTokens * 4);
+    ref_gate.fill(0xcd);
+    ref_up.fill(0xcd);
+    DeviceArena reference_workspace(capacity);
+    {
+        Tensor gate_out(ref_gate.data(), DType::FP32, {768, kTokens});
+        Tensor up_out(ref_up.data(), DType::FP32, {768, kTokens});
+        ops::linear(x, gate_view, gate_out, ops::LinearPolicy::A16Only, reference_workspace,
+                    nullptr);
+        ops::linear(x, up_view, up_out, ops::LinearPolicy::A16Only, reference_workspace, nullptr);
+        cuda_synchronize();
+    }
+    failures += ref_gate.verify_guards("BF16 FP32 rows pair reference gate");
+    failures += ref_up.verify_guards("BF16 FP32 rows pair reference up");
+    const auto ref_gate_bytes = from_device<std::uint8_t>(ref_gate.data(), ref_gate.bytes());
+    const auto ref_up_bytes   = from_device<std::uint8_t>(ref_up.data(), ref_up.bytes());
+    const auto compare        = [&](GuardedDeviceBuffer& gate_out, GuardedDeviceBuffer& up_out,
+                                    std::string_view name) {
+        failures += gate_out.verify_guards(std::string("BF16 FP32 rows pair gate ") +
+                                           std::string(name));
+        failures += up_out.verify_guards(std::string("BF16 FP32 rows pair up ") +
+                                         std::string(name));
+        const bool same = from_device<std::uint8_t>(gate_out.data(), gate_out.bytes()) ==
+                              ref_gate_bytes &&
+                          from_device<std::uint8_t>(up_out.data(), up_out.bytes()) == ref_up_bytes;
+        if (!same) {
+            std::cerr << "BF16 FP32 rows pair " << name
+                      << " differs from its two linear calls\n";
+            ++failures;
+        } else {
+            std::printf("P1_BITS BF16 FP32 rows pair %.*s diffs=0\n",
+                        static_cast<int>(name.size()), name.data());
+        }
+    };
+    const auto run = [&](bool replay, bool routed, std::string_view name) {
+        reset_fp32_rows_launches();
+        got_gate.fill(0xcd);
+        got_up.fill(0xcd);
+        Tensor gate_out(got_gate.data(), DType::FP32, {768, kTokens});
+        Tensor up_out(got_up.data(), DType::FP32, {768, kTokens});
+        const ops::LinearInto products[] = {{&gate_view, &gate_out, ops::LinearPolicy::A16Only},
+                                            {&up_view, &up_out, ops::LinearPolicy::A16Only}};
+        DeviceArena workspace(capacity);
+        DeviceContext context;
+        const auto launch = [&] {
+            ops::linear_together(x, products, workspace, context.stream);
+        };
+        cuda_synchronize();
+        if (replay) {
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable graph;
+            definition.capture(context.stream, launch);
+            failures += verify_fp32_rows_launches(0, routed ? 1 : 0,
+                                                  std::string(name) + " capture");
+            graph.instantiate(definition);
+            graph.launch(context.stream);
+        } else {
+            launch();
+        }
+        cuda_synchronize();
+        failures += verify_fp32_rows_launches(0, routed ? 1 : 0,
+                                              std::string(name) +
+                                                  (replay ? " replay" : " eager"));
+    };
+    run(false, false, "compiled eager");
+    compare(got_gate, got_up, "compiled eager");
+    run(true, false, "compiled graph");
+    compare(got_gate, got_up, "compiled graph");
+    {
+        const ops::DeviceRouteForce force("bf16_fp32_rows/12/768x2048", "rows");
+        if (ops::device_route_schedule("bf16_fp32_rows/12/768x2048", kTokens) != "rows") {
+            std::cerr << "BF16 FP32 rows pair: the forced route did not answer\n";
+            ++failures;
+        }
+        run(false, !ops::current_device_pre_turing(), "forced eager");
+        compare(got_gate, got_up, "forced eager");
+        run(true, !ops::current_device_pre_turing(), "forced graph");
+        compare(got_gate, got_up, "forced graph");
+
+        // The public Linear contract rejects an 8-byte-aligned activation before dispatch. The
+        // forced route must not weaken that validation or launch its kernel.
+        DeviceBuffer storage(bits.size() * sizeof(std::uint16_t) + 16);
+        void* misaligned_data = static_cast<std::byte*>(storage.p) + 8;
+        cuda_check(cudaMemcpy(misaligned_data, bits.data(), bits.size() * sizeof(std::uint16_t),
+                              cudaMemcpyHostToDevice),
+                   "copy misaligned pair activation");
+        if (reinterpret_cast<std::uintptr_t>(misaligned_data) % 16 != 8) {
+            std::cerr << "BF16 FP32 rows pair: unaligned-input control is not 8-byte aligned\n";
+            ++failures;
+        }
+        Tensor misaligned_x(misaligned_data, DType::BF16, {2048, kTokens});
+        got_gate.fill(0xcd);
+        got_up.fill(0xcd);
+        reset_fp32_rows_launches();
+        bool rejected = false;
+        try {
+            Tensor gate_out(got_gate.data(), DType::FP32, {768, kTokens});
+            Tensor up_out(got_up.data(), DType::FP32, {768, kTokens});
+            const ops::LinearInto products[] = {
+                {&gate_view, &gate_out, ops::LinearPolicy::A16Only},
+                {&up_view, &up_out, ops::LinearPolicy::A16Only}};
+            DeviceArena workspace(capacity);
+            ops::linear_together(misaligned_x, products, workspace, nullptr);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            std::cerr << "BF16 FP32 rows pair accepted an unaligned public input\n";
+            ++failures;
+        }
+        failures += verify_fp32_rows_launches(0, 0, "BF16 FP32 rows pair unaligned input route");
+        failures += got_gate.verify_guards("BF16 FP32 rows pair unaligned input gate");
+        failures += got_up.verify_guards("BF16 FP32 rows pair unaligned input up");
+    }
+    failures += gate.verify_preserved("BF16 FP32 rows pair gate weight");
+    failures += up.verify_preserved("BF16 FP32 rows pair up weight");
+    if (from_device<std::uint16_t>(input, bits.size()) != bits) {
+        std::cerr << "BF16 FP32 rows pair: modified its activation\n";
+        ++failures;
+    }
+    return failures;
+}
+
+// The shapes around the two entries that must stay on their original launches: the full vocab
+// head (120832 rows, 15104 GEMV blocks) and a two-product list with one partial-row write.
+int run_fp32_row_controls() {
+    int failures = 0;
+    DeviceWeight head(make_patterned(120832, 2048, 441U));
+    {
+        const ops::DeviceRouteForce force("bf16_fp32_rows/12/2048x768", "rows");
+        reset_fp32_rows_launches();
+        failures += run_bf16_linear_case(head, 12, false, true);
+        failures += verify_fp32_rows_launches(0, 0, "BF16 FP32 rows full head control");
+    }
+    {
+        constexpr std::int32_t kTokens = 12, kRows = 768, kPitch = 800, kFirst = 13;
+        const ops::DeviceRouteForce force("bf16_fp32_rows/12/768x2048", "rows");
+        DeviceWeight weight(make_patterned(kRows, 2048, 443U));
+        const auto bits    = make_activation_bits(2048, kTokens);
+        DeviceBuffer input = to_device(bits);
+        Tensor x(input.p, DType::BF16, {2048, kTokens});
+        DeviceArena workspace(256);
+        GuardedDeviceBuffer pitched(std::size_t(kPitch) * kTokens * 4);
+        GuardedDeviceBuffer compact(std::size_t(kRows) * kTokens * 4);
+        GuardedDeviceBuffer full(std::size_t(kRows) * kTokens * 4);
+        pitched.fill(0xa5);
+        compact.fill(0xa5);
+        full.fill(0xa5);
+        Tensor wide(pitched.data(), DType::FP32, {kPitch, kTokens});
+        Tensor own(compact.data(), DType::FP32, {kRows, kTokens});
+        Tensor full_out(full.data(), DType::FP32, {kRows, kTokens});
+        reset_fp32_rows_launches();
+        ops::linear(x, weight.view(), own, ops::LinearPolicy::A16Only, workspace, nullptr);
+        const Weight view = weight.view();
+        const ops::LinearInto products[] = {
+            {&view, &wide, ops::LinearPolicy::A16Only, kFirst},
+            {&view, &full_out, ops::LinearPolicy::A16Only}};
+        ops::linear_together(x, products, workspace, nullptr);
+        cuda_synchronize();
+        failures += verify_fp32_rows_launches(0, 0, "BF16 FP32 rows partial write route");
+        failures += pitched.verify_guards("BF16 FP32 rows partial write");
+        failures += full.verify_guards("BF16 FP32 rows partial-write companion");
+        const auto got  = from_device<std::uint8_t>(pitched.data(), pitched.bytes());
+        const auto ref  = from_device<std::uint8_t>(compact.data(), compact.bytes());
+        if (from_device<std::uint8_t>(full.data(), full.bytes()) != ref) {
+            std::cerr << "BF16 FP32 rows partial-write companion differs from its own call\n";
+            ++failures;
+        }
+        bool same       = true;
+        for (std::int32_t t = 0; t < kTokens && same; ++t) {
+            for (std::int32_t row = 0; row < kRows; ++row) {
+                const std::size_t from = (std::size_t(t) * kPitch + kFirst + row) * sizeof(float);
+                const std::size_t to   = (std::size_t(t) * kRows + row) * sizeof(float);
+                if (!std::equal(ref.begin() + to, ref.begin() + to + sizeof(float),
+                                got.begin() + from)) {
+                    std::cerr << "BF16 FP32 rows partial write differs at token " << t
+                              << " row " << row << "\n";
+                    same = false;
+                    break;
+                }
+            }
+        }
+        failures += same ? 0 : 1;
+    }
+    return failures;
+}
+
+// N1 coverage: dense0's 6912x2048 FP32 gate/up pair and 2048x6912 BF16 down route at the
+// widths 1..12, with 13 falling back; each result keeps the bytes of its unforced linear path.
+int run_n1_row_reuse_shapes() {
+    int failures = 0;
+    if (ops::current_device_pre_turing()) { return 0; }
+    DeviceContext context;
+    const std::vector<std::int32_t> widths = {1, 2, 11, 12, 13};
+    {
+        DeviceWeight gate(make_patterned(6912, 2048, 451U));
+        DeviceWeight up(make_patterned(6912, 2048, 453U));
+        const Weight gate_view = gate.view(), up_view = up.view();
+        for (const std::int32_t tokens : widths) {
+            const auto bits    = make_activation_bits(2048, tokens);
+            DeviceBuffer input = to_device(bits);
+            Tensor x(input.p, DType::BF16, {2048, tokens});
+            const std::size_t bytes = std::size_t(6912) * tokens * sizeof(float);
+            GuardedDeviceBuffer ref_gate(bytes), ref_up(bytes), got_gate(bytes), got_up(bytes);
+            ref_gate.fill(0xcd);
+            ref_up.fill(0xcd);
+            got_gate.fill(0xcd);
+            got_up.fill(0xcd);
+            Tensor rg(ref_gate.data(), DType::FP32, {6912, tokens});
+            Tensor ru(ref_up.data(), DType::FP32, {6912, tokens});
+            Tensor gg(got_gate.data(), DType::FP32, {6912, tokens});
+            Tensor gu(got_up.data(), DType::FP32, {6912, tokens});
+            DeviceArena workspace(std::max<std::size_t>(
+                256, ops::linear_workspace_capacity_bytes(QType::BF16, 6912, 2048,
+                                                          ops::LinearPolicy::A16Only, tokens,
+                                                          tokens)));
+            const ops::LinearInto reference_products[] = {
+                {&gate_view, &rg, ops::LinearPolicy::A16Only},
+                {&up_view, &ru, ops::LinearPolicy::A16Only}};
+            ops::linear_together(x, reference_products, workspace, context.stream);
+            const ops::LinearInto got_products[] = {
+                {&gate_view, &gg, ops::LinearPolicy::A16Only},
+                {&up_view, &gu, ops::LinearPolicy::A16Only}};
+            {
+                const ops::DeviceRouteForce force("bf16_fp32_rows/12/6912x2048", "rows");
+                reset_fp32_rows_launches();
+                ops::linear_together(x, got_products, workspace, context.stream);
+                cuda_synchronize(context.stream);
+                failures += verify_row_reuse_launches(0, tokens <= 12 ? 1 : 0, 0,
+                                                      "N1 dense0 pair T=" +
+                                                          std::to_string(tokens));
+            }
+            const auto ref_b = from_device<std::uint8_t>(ref_gate.data(), bytes);
+            const auto got_b = from_device<std::uint8_t>(got_gate.data(), bytes);
+            if (ref_b != got_b ||
+                from_device<std::uint8_t>(ref_up.data(), bytes) !=
+                    from_device<std::uint8_t>(got_up.data(), bytes)) {
+                std::cerr << "N1 dense0 pair T=" << tokens
+                          << " differs from the compiled pair path\n";
+                ++failures;
+            }
+        }
+    }
+    {
+        DeviceWeight down(make_patterned(2048, 6912, 455U));
+        const Weight down_view = down.view();
+        for (const std::int32_t tokens : widths) {
+            const auto bits    = make_activation_bits(6912, tokens);
+            DeviceBuffer input = to_device(bits);
+            Tensor x(input.p, DType::BF16, {6912, tokens});
+            const std::size_t bytes = std::size_t(2048) * tokens * sizeof(std::uint16_t);
+            GuardedDeviceBuffer ref(bytes), got(bytes);
+            ref.fill(0xcd);
+            got.fill(0xcd);
+            Tensor r(ref.data(), DType::BF16, {2048, tokens});
+            Tensor g(got.data(), DType::BF16, {2048, tokens});
+            DeviceArena workspace(std::max<std::size_t>(
+                256, ops::linear_workspace_capacity_bytes(QType::BF16, 2048, 6912,
+                                                          ops::LinearPolicy::A16Only, tokens,
+                                                          tokens)));
+            ops::linear(x, down_view, r, ops::LinearPolicy::A16Only, workspace, context.stream);
+            {
+                const ops::DeviceRouteForce force("bf16_bf16_rows/12/2048x6912", "rows");
+                reset_fp32_rows_launches();
+                ops::linear(x, down_view, g, ops::LinearPolicy::A16Only, workspace, context.stream);
+                cuda_synchronize(context.stream);
+                failures += verify_row_reuse_launches(0, 0, tokens <= 12 ? 1 : 0,
+                                                      "N1 dense0 down T=" +
+                                                          std::to_string(tokens));
+            }
+            if (from_device<std::uint8_t>(ref.data(), bytes) !=
+                from_device<std::uint8_t>(got.data(), bytes)) {
+                std::cerr << "N1 dense0 down T=" << tokens
+                          << " differs from the compiled GEMV path\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int run_bf16_linear() {
     int failures = 0;
     {
@@ -626,6 +1168,10 @@ int run_bf16_linear() {
     }
     failures += run_selector_linear();
     failures += run_general_bf16_linear();
+    failures += run_fp32_rows();
+    failures += run_fp32_rows_pair_routes();
+    failures += run_fp32_row_controls();
+    failures += run_n1_row_reuse_shapes();
     {
         DeviceWeight vision(make_patterned(1152, 768, 422U));
         const ops::DeviceRouteForce force("bf16_projection/bf16/1152x768/1152", "lt");

@@ -1,0 +1,56 @@
+==============================================================================
+FILE      : <llama.cpp-dir>/model/Hy-MT3-30B-A3B-Q4_K_M.gguf
+version   : 3
+tensors   : 766
+kv pairs  : 41
+------------------------------------------------------------------------------
+general.architecture                                 = 'hy_v3'
+general.basename                                     = 'Hy-MT3'
+general.file_type                                    = 15
+general.name                                         = 'Hy MT3 30B A3B'
+general.quantization_version                         = 2
+general.size_label                                   = '30B-A3B'
+general.type                                         = 'model'
+hy_v3.attention.head_count                           = 32
+hy_v3.attention.head_count_kv                        = 4
+hy_v3.attention.key_length                           = 128
+hy_v3.attention.layer_norm_rms_epsilon               = 9.999999747378752e-06
+hy_v3.attention.value_length                         = 128
+hy_v3.block_count                                    = 48
+hy_v3.context_length                                 = 262144
+hy_v3.embedding_length                               = 2048
+hy_v3.expert_count                                   = 128
+hy_v3.expert_feed_forward_length                     = 768
+hy_v3.expert_gating_func                             = 2
+hy_v3.expert_shared_feed_forward_length              = 768
+hy_v3.expert_used_count                              = 8
+hy_v3.expert_weights_norm                            = True
+hy_v3.expert_weights_scale                           = 2.8259999752044678
+hy_v3.feed_forward_length                            = 6912
+hy_v3.rope.freq_base                                 = 11158840.0
+quantize.imatrix.chunks_count                        = 1156
+quantize.imatrix.dataset                             = 'calib_chat.txt'
+quantize.imatrix.entries_count                       = 524
+quantize.imatrix.file                                = 'imatrix.gguf'
+tokenizer.chat_template                              = "{# ----------‑‑‑ special token variables ‑‑‑---------- #}\n{%- set HYTK = '' %}\n{%- set bos_token = '<｜hy_begin▁of▁sentence｜>' %}\n{%- set pad_token = '<｜hy_▁pad▁｜>' %}\n{%- set user_token = '<｜hy_User｜>' %}\n{%- set assistant_token = '<｜hy_Assistant｜>' %}\n{%- set eos_token = '<eos:6124c78e>' %}\...(len=11083)
+tokenizer.ggml.add_bos_token                         = False
+tokenizer.ggml.add_eos_token                         = False
+tokenizer.ggml.bos_token_id                          = 120000
+tokenizer.ggml.clean_spaces                          = False
+tokenizer.ggml.eos_token_id                          = 120025
+tokenizer.ggml.merges                                = ['Ġ Ġ', 'Ġ t', 'Ġ a', 'i n', 'h e', 'r e', 'o n', 'ĠĠ ĠĠ', '... (119750 more)']
+tokenizer.ggml.model                                 = 'gpt2'
+tokenizer.ggml.padding_token_id                      = 120002
+tokenizer.ggml.pre                                   = 'hunyuan-dense'
+tokenizer.ggml.seperator_token_id                    = 120007
+tokenizer.ggml.token_type                            = [1, 1, 1, 1, 1, 1, 1, 1, '... (120824 more)']
+tokenizer.ggml.tokens                                = ['!', '"', '#', '$', '%', '&', "'", '(', '... (120824 more)']
+------------------------------------------------------------------------------
+参数量合计 : 30.06 B
+权重字节合计(按类型估算): 18.12 GiB / 19.46 GB
+分类型:
+   Q4_K         23.757 B params  ~   12.45 GiB
+   Q6_K          5.436 B params  ~    4.11 GiB
+   BF16          0.759 B params  ~    1.41 GiB
+   Q8_0          0.101 B params  ~    0.10 GiB
+   F32           0.013 B params  ~    0.05 GiB

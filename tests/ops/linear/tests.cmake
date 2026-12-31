@@ -80,6 +80,7 @@ ninfer_add_op_test(ninfer_linear_fp8_a8_test
 
 ninfer_add_op_test(ninfer_linear_bf16_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_a16.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/bf16_gemv_reference.cu"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_gguf_test
@@ -94,6 +95,26 @@ ninfer_add_op_test(ninfer_linear_gguf_moe_iq1m_test
 ninfer_add_op_test(ninfer_linear_gguf_vector_rows_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_vector_rows.cpp"
   LIBRARIES ninfer_ops)
+
+# The compact vector expert kernels at HYV3's expert shapes: their gated BF16 middles and weighted
+# fixed-point sums are the generic vector kernels' bytes for byte.
+ninfer_add_op_test(ninfer_linear_gguf_moe_compact_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_compact.cu"
+  LIBRARIES ninfer_ops)
+
+target_include_directories(ninfer_linear_gguf_moe_compact_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# The compact vector expert kernels' Q3_K/Q4_K gate/up and Q3_K/IQ2_S down forms at HYV3's expert
+# shapes, against the generic vector kernels' bytes for byte.
+ninfer_add_op_test(ninfer_linear_gguf_compact_kq_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_compact_kq.cu"
+  LIBRARIES ninfer_ops)
+
+target_include_directories(ninfer_linear_gguf_compact_kq_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 
 ninfer_add_op_test(ninfer_linear_gguf_mmq_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_store.cu"

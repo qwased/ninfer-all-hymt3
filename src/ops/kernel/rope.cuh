@@ -228,6 +228,26 @@ __device__ __forceinline__ void generic_axis_frequency(int axes, int head_dim, i
     }
 }
 
+// The 1D text RoPE angle pair shared by rope_generic_kernel and fused Q/K preparation kernels.
+__device__ __forceinline__ void text1d_rope_sincos(const std::int32_t* positions,
+                                                   std::int32_t tokens, int token, int pair,
+                                                   std::int32_t head_dim, std::int32_t rotary_dim,
+                                                   float theta, float* sine, float* cosine) {
+    if (head_dim == 128 && rotary_dim == 128 && theta == 1.0e7F) {
+        fixed_sincos<RopeKernelMode::DflashText1D>(positions, tokens, token, pair, sine, cosine);
+    } else if (rotary_dim == 64 && theta == 1.0e7F) {
+        // The text kernels' table, which powf misses by an ulp on seven of the 32 pairs: FP32
+        // keys of an FP16 cache and tensor-parallel head shares, which this kernel rotates,
+        // turn by the angles of the queries the fixed kernels rotate.
+        fixed_sincos<RopeKernelMode::Text1D>(positions, tokens, token, pair, sine, cosine);
+    } else {
+        const float exponent  = -2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
+        const float frequency = powf(theta, exponent);
+        const float angle     = static_cast<float>(positions[token]) * frequency;
+        sincosf(angle, sine, cosine);
+    }
+}
+
 template <typename Value = __nv_bfloat16, bool Yarn = false>
 static __global__ void
 rope_generic_kernel(const std::int32_t* positions, std::int32_t axes, Value* q, Value* k,
@@ -253,20 +273,12 @@ rope_generic_kernel(const std::int32_t* positions, std::int32_t axes, Value* q, 
             sincosf(position * table.inverse_frequency[pair], &sin_cache[pair], &cos_cache[pair]);
             sin_cache[pair] *= table.attention_factor;
             cos_cache[pair] *= table.attention_factor;
-        } else if (axes == 1 && head_dim == 128 && rotary_dim == 128 && theta == 1.0e7F) {
-            fixed_sincos<RopeKernelMode::DflashText1D>(positions, tokens, token, pair,
-                                                       &sin_cache[pair], &cos_cache[pair]);
-        } else if (axes != 2 && rotary_dim == 64 && theta == 1.0e7F) {
-            // The text kernels' table, which powf misses by an ulp on seven of the 32 pairs: FP32
-            // keys of an FP16 cache and tensor-parallel head shares, which this kernel rotates,
-            // turn by the angles of the queries the fixed kernels rotate.
-            if (axes == 3) {
-                fixed_sincos<RopeKernelMode::TextMrope>(positions, tokens, token, pair,
-                                                        &sin_cache[pair], &cos_cache[pair]);
-            } else {
-                fixed_sincos<RopeKernelMode::Text1D>(positions, tokens, token, pair,
-                                                     &sin_cache[pair], &cos_cache[pair]);
-            }
+        } else if (axes == 1) {
+            text1d_rope_sincos(positions, tokens, token, pair, head_dim, rotary_dim, theta,
+                               &sin_cache[pair], &cos_cache[pair]);
+        } else if (axes == 3 && rotary_dim == 64 && theta == 1.0e7F) {
+            fixed_sincos<RopeKernelMode::TextMrope>(positions, tokens, token, pair,
+                                                    &sin_cache[pair], &cos_cache[pair]);
         } else {
             int axis       = 0;
             float exponent = 0.0F;

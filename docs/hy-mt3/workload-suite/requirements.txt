@@ -1,0 +1,6 @@
+# Python 3.11 is the validated interpreter (ninfer-all/.venv-hyv3).
+orjson>=3.9
+nvidia-ml-py>=12
+aiohttp>=3.9
+# Optional: offline token counting in recorder/analyze.py --model-dir
+# transformers>=4.40

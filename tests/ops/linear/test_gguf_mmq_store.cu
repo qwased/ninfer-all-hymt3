@@ -406,7 +406,7 @@ std::vector<std::uint8_t> device_bytes(const void* device, std::size_t bytes) {
 }
 
 RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, int rows, int k,
-                   int columns, const DeviceBuffer& weight, const DeviceBuffer& activation,
+                   int columns, const void* weight_ptr, const DeviceBuffer& activation,
                    const std::vector<__nv_bfloat16>& initial, bool tail) {
     const ninfer::ops::DeviceRouteForce force(a.dense_key, schedule);
     RouteRun run;
@@ -426,7 +426,7 @@ RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, 
     stored.copy_from_host(initial.data(), stored.bytes);
     accumulated.copy_from_host(initial.data(), accumulated.bytes);
 
-    gguf::matrix_product(c.type, weight.p, row_bytes, rows, k, activation.p, columns,
+    gguf::matrix_product(c.type, weight_ptr, row_bytes, rows, k, activation.p, columns,
                          static_cast<float*>(plane.p), rows, fixup.p, nullptr, tail);
     check(cudaDeviceSynchronize(), "async route float product");
     run.parts.push_back(device_bytes(plane.p, plane_bytes));
@@ -434,7 +434,7 @@ RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, 
 
     for (const bool accumulate : {false, true}) {
         DeviceBuffer& destination = accumulate ? accumulated : stored;
-        gguf::matrix_product_bf16(c.type, weight.p, row_bytes, rows, k, activation.p, columns,
+        gguf::matrix_product_bf16(c.type, weight_ptr, row_bytes, rows, k, activation.p, columns,
                                   static_cast<__nv_bfloat16*>(destination.p), rows,
                                   static_cast<float*>(partial.p), fixup.p, nullptr, accumulate,
                                   tail);
@@ -448,14 +448,14 @@ RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, 
 
 // Eight experts of 640 rows in one bank followed by zeros (a row's last 256-value step reads into
 // the next row, past the last one into the zeros); `expect_copy` is the async route's staging copy.
+// `bank_slack` is the zeroed tail that lets the generic K=2560 route read past the last row; pass 0
+// for an exact-size bank so memcheck catches a last-row overread.
 void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int expect_copy,
-                        int k = 2560) {
-    constexpr int rows = 640;
-    constexpr int experts = 8;
-    constexpr int per_token = 2;
+                        int k = 2560, const char* compiled_schedule = "", int rows = 640,
+                        int experts = 8, int per_token = 2, std::size_t bank_slack = 4096) {
     const std::int64_t row_bytes = row_bytes_of(c, k);
     const std::size_t expert_bytes = std::size_t(rows) * std::size_t(row_bytes);
-    DeviceBuffer bank(experts * expert_bytes + 4096);
+    DeviceBuffer bank(experts * expert_bytes + bank_slack);
     check(cudaMemset(bank.p, 0, bank.bytes), "moe route bank");
     std::vector<const void*> pointers;
     for (int expert = 0; expert < experts; ++expert) {
@@ -490,7 +490,7 @@ void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int ex
     std::vector<std::uint8_t> results[2];
     int offered[2] = {0, 0};
     int index = 0;
-    for (const char* schedule : {"", "async"}) {
+    for (const char* schedule : {compiled_schedule, "async"}) {
         const ninfer::ops::DeviceRouteForce force(a.moe_key, schedule);
         offered[index] = a.moe(rows, k, pairs / experts, row_bytes);
         DeviceBuffer plane(plane_bytes);
@@ -569,7 +569,7 @@ void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
 // not a whole number of 256-value steps and zeros follow the last row.
 void compare_routes(const TypeCase& c, const AsyncCase& a,
                     const std::vector<std::uint8_t>& host_weight, int rows, int k, int columns,
-                    int expect_copy, bool tail = false) {
+                    int expect_copy, bool tail = false, const char* compiled_schedule = "") {
     DeviceBuffer weight(host_weight.size() + 4096);
     check(cudaMemset(weight.p, 0, weight.bytes), "async route weight");
     weight.copy_from_host(host_weight.data(), host_weight.size());
@@ -591,10 +591,10 @@ void compare_routes(const TypeCase& c, const AsyncCase& a,
                                          columns, nullptr, activation.p, nullptr);
     }
 
-    const RouteRun compiled =
-        run_route("", c, a, rows, k, columns, weight, activation, initial, tail);
+    const RouteRun compiled = run_route(compiled_schedule, c, a, rows, k, columns, weight.p,
+                                        activation, initial, tail);
     const RouteRun async =
-        run_route("async", c, a, rows, k, columns, weight, activation, initial, tail);
+        run_route("async", c, a, rows, k, columns, weight.p, activation, initial, tail);
     const std::string label = std::string(c.name) + " rows=" + std::to_string(rows) + " K=" +
                               std::to_string(k) + " T=" + std::to_string(columns);
     if (compiled.async) {
@@ -616,6 +616,185 @@ void compare_routes(const TypeCase& c, const AsyncCase& a,
     }
     std::cout << "OK GGUF MMQ async " << label << " fixup=" << (compiled.fixup_bytes != 0)
               << " copy=" << async.async << '\n';
+}
+
+void compare_iq2s_async() {
+    const AsyncCase a{gguf::GgmlType::IQ2_S, "gguf_matrix/iq2_s", "gguf_moe_matrix/iq2_s",
+                      dense_async_offered<GGML_TYPE_IQ2_S>, moe_async_offered<GGML_TYPE_IQ2_S>};
+    const TypeCase& c = *std::find_if(std::begin(kCases), std::end(kCases), [](const TypeCase& t) {
+        return t.type == gguf::GgmlType::IQ2_S;
+    });
+    if (gguf::detail::async_copy_width<GGML_TYPE_IQ2_S>(656, 0) != 16 ||
+        gguf::detail::async_copy_width<GGML_TYPE_IQ2_S>(656, 8) != 0 ||
+        gguf::detail::async_copy_width<GGML_TYPE_IQ2_S>(820, 0) != 0) {
+        throw std::runtime_error("iq2_s: unexpected async_copy_width alignment contract");
+    }
+    const auto dense_offered =
+        offered_tiles(c, a.dense_key, [&](int columns) { return a.dense(256, columns, 656); });
+    const auto moe_offered =
+        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2048, columns, 656); });
+    for (const int k : {2048, 4096, 8192}) {
+        const auto row_bytes = row_bytes_of(c, k);
+        const auto k_offered = offered_tiles(
+            c, a.dense_key, [&](int columns) { return a.dense(256, columns, row_bytes); });
+        const auto host_weight = make_weight(c, 256, k, 0x6211u + static_cast<unsigned>(k));
+        for (const int columns : {16, 32, 64, 128, 129}) {
+            compare_routes(c, a, host_weight, 256, k, columns, k_offered.at(column_tile(columns)),
+                           false, "compiled");
+        }
+    }
+    // Unaligned row_bytes (k=2560 -> 820 B) must stay on the compiled path even if forced async.
+    {
+        const auto host_weight = make_weight(c, 256, 2560, 0x6299u);
+        compare_routes(c, a, host_weight, 256, 2560, 64, 0, false, "compiled");
+    }
+    // Runtime unaligned weight base pointer (+8 B) must fall back safely from forced async.
+    {
+        constexpr int rows = 256;
+        constexpr int k = 2048;
+        constexpr int columns = 64;
+        const std::int64_t row_bytes = row_bytes_of(c, k);
+        const auto host_weight = make_weight(c, rows, k, 0x62AAu);
+        DeviceBuffer aligned(host_weight.size() + 4096);
+        check(cudaMemset(aligned.p, 0, aligned.bytes), "iq2_s aligned weight pad");
+        aligned.copy_from_host(host_weight.data(), host_weight.size());
+        DeviceBuffer padded(host_weight.size() + 4096 + 16);
+        check(cudaMemset(padded.p, 0, padded.bytes), "iq2_s unaligned base pad");
+        auto* unaligned_ptr = static_cast<std::uint8_t*>(padded.p) + 8;
+        check(cudaMemcpy(unaligned_ptr, host_weight.data(), host_weight.size(),
+                         cudaMemcpyHostToDevice),
+              "iq2_s unaligned weight");
+        if (gguf::detail::async_copy_width<GGML_TYPE_IQ2_S>(
+                row_bytes, reinterpret_cast<std::uintptr_t>(unaligned_ptr)) != 0) {
+            throw std::runtime_error("iq2_s: +8 B pointer did not trigger async fallback");
+        }
+        std::mt19937 rng(0x62ABu);
+        std::uniform_real_distribution<float> sample(-0.25f, 0.25f);
+        std::vector<__nv_bfloat16> input_host(static_cast<std::size_t>(k) * columns);
+        std::vector<__nv_bfloat16> initial(static_cast<std::size_t>(rows) * columns);
+        for (auto& v : input_host) { v = __float2bfloat16(sample(rng)); }
+        for (auto& v : initial) { v = __float2bfloat16(sample(rng)); }
+        DeviceBuffer input(input_host.size() * sizeof(__nv_bfloat16));
+        input.copy_from_host(input_host.data(), input.bytes);
+        DeviceBuffer activation(gguf::matrix_activation_bytes(k, columns));
+        gguf::quantize_matrix_activation(c.type, static_cast<const __nv_bfloat16*>(input.p), k,
+                                         columns, nullptr, activation.p, nullptr);
+        const RouteRun aligned_ref =
+            run_route("compiled", c, a, rows, k, columns, aligned.p, activation, initial, false);
+        const RouteRun unaligned_compiled = run_route("compiled", c, a, rows, k, columns,
+                                                      unaligned_ptr, activation, initial, false);
+        const RouteRun unaligned_async =
+            run_route("async", c, a, rows, k, columns, unaligned_ptr, activation, initial, false);
+        if (aligned_ref.parts != unaligned_compiled.parts ||
+            aligned_ref.parts != unaligned_async.parts) {
+            throw std::runtime_error(
+                "iq2_s: runtime unaligned base differed from aligned compiled reference");
+        }
+        if (dense_offered.at(column_tile(columns)) == 0) {
+            std::cout << "NOTE: async tiles not offered on this device; skipped runtime "
+                         "async-to-compiled fallback discrimination for iq2_s +8 B\n";
+        } else {
+            std::cout << "OK GGUF MMQ async iq2_s runtime-unaligned-base fallback (float+bf16+fixup)\n";
+        }
+    }
+    // Default (empty) schedule enables IQ2_S async at k=2048/4096/8192 when supported.
+    {
+        const ninfer::ops::DeviceRouteForce force(a.dense_key, "");
+        for (const int k : {2048, 4096, 8192}) {
+            const auto row_bytes = row_bytes_of(c, k);
+            for (const int columns : {16, 32, 64, 128}) {
+                if (a.dense(256, columns, row_bytes) != dense_offered.at(columns)) {
+                    throw std::runtime_error(
+                        "iq2_s: default schedule did not match offered async width");
+                }
+            }
+        }
+    }
+    if (gguf::moe_matrix_supported(c.type, 640, 2048, false, false)) {
+        for (const int pairs : {64, 128, 192, 256, 384, 512, 1024}) {
+            compare_moe_routes(c, a, pairs, moe_offered.at(column_tile(pairs / 8)), 2048,
+                               "compiled");
+        }
+        if (gguf::moe_matrix_supported(c.type, 640, 2560, false, false)) {
+            compare_moe_routes(c, a, 512, 0, 2560, "compiled");
+        }
+        const ninfer::ops::DeviceRouteForce force(a.moe_key, "");
+        for (const int columns : {16, 32, 64, 128}) {
+            if (a.moe(640, 2048, columns, 656) != moe_offered.at(columns)) {
+                throw std::runtime_error(
+                    "iq2_s: default MoE schedule did not match offered async width");
+            }
+        }
+    }
+}
+
+// HYV3's IQ3_S down projection: 2048 rows over K=768, so a row is 3 blocks = 330 bytes and
+// the row-to-row 16-byte phase drifts by 10. J=128 is selected at 128 pairs per active expert,
+// and MMQ_ITER_K/qk = 256/256 makes the async loader's smem row stride 1, not the global 3.
+void compare_iq3s_hyv3_async() {
+    const TypeCase& c = *std::find_if(std::begin(kCases), std::end(kCases), [](const TypeCase& t) {
+        return t.type == gguf::GgmlType::IQ3_S;
+    });
+    const AsyncCase a{gguf::GgmlType::IQ3_S, nullptr, "gguf_moe_matrix/iq3_s", nullptr,
+                      moe_async_offered<GGML_TYPE_IQ3_S>};
+    if (!gguf::moe_matrix_supported(c.type, 2048, 768, false, false)) {
+        std::cout << "NOTE: IQ3_S HYV3 routed matrix is not supported on this device; skipping\n";
+        return;
+    }
+    const int offered = moe_async_offered<GGML_TYPE_IQ3_S>(2048, 768, 128, 330);
+    if (offered == 0) {
+        std::cout << "NOTE: IQ3_S HYV3 async is not offered on this device; skipping async arm\n";
+        return;
+    }
+    if (gguf::detail::async_copy_width<GGML_TYPE_IQ3_S>(330, 0) != 16) {
+        throw std::runtime_error("iq3_s: HYV3 row_bytes=330 did not take 16-byte staging");
+    }
+    if (offered != 16) {
+        throw std::runtime_error("iq3_s: HYV3 down offered copy width " +
+                                 std::to_string(offered) + " instead of 16");
+    }
+    const auto launch =
+        gguf::detail::select_moe_launch<GGML_TYPE_IQ3_S>(2048, 768, 128, true, 16);
+    if (launch.J != 128 || launch.async != 16) {
+        throw std::runtime_error("iq3_s: HYV3 down did not select J=128 async=16");
+    }
+    // Exact-size bank: a read past the final expert's last row is outside the allocation, so the
+    // memcheck run catches a tail regression instead of reading the historical 4 KiB zero tail.
+    compare_moe_routes(c, a, 16384, 16, 768, "compiled", 2048, 128, 8, 0);
+}
+
+// HYV3/Compact's Q3_K routed projections: gate/up 1536 rows over K=2048 (8 blocks a row) and down
+// 2048 rows over K=768 (3 blocks a row, the phase drifts by 10 per row). Both span 128 B padded
+// async staging by default on this device. Exact-size banks catch a last-row overread.
+void compare_q3k_hyv3_async() {
+    const TypeCase& c = *std::find_if(std::begin(kCases), std::end(kCases), [](const TypeCase& t) {
+        return t.type == gguf::GgmlType::Q3_K;
+    });
+    const AsyncCase a{gguf::GgmlType::Q3_K, nullptr, "gguf_moe_matrix/q3_k", nullptr,
+                      moe_async_offered<GGML_TYPE_Q3_K>};
+    if (!gguf::moe_matrix_supported(c.type, 2048, 768, false, false) ||
+        !gguf::moe_matrix_supported(c.type, 1536, 2048, false, false)) {
+        std::cout << "NOTE: Q3_K HYV3 routed matrices are not supported on this device; skipping\n";
+        return;
+    }
+    if (gguf::detail::async_copy_width<GGML_TYPE_Q3_K>(330, 0) != 16 ||
+        gguf::detail::async_copy_width<GGML_TYPE_Q3_K>(880, 0) != 16 ||
+        gguf::detail::async_copy_width<GGML_TYPE_Q3_K>(880, 8) != 0) {
+        throw std::runtime_error("q3_k: padded async copy width is wrong");
+    }
+    for (const auto& shape : {std::pair{2048, 768}, std::pair{1536, 2048}}) {
+        for (const int columns : {16, 32, 64, 128}) {
+            if (a.moe(shape.first, shape.second, columns, 0) != 16) {
+                throw std::runtime_error("q3_k: the default MoE route did not take async at " +
+                                         std::to_string(columns) + " columns");
+            }
+        }
+    }
+    // Narrower real pair counts exercise J=128, 64, 32 and 16 on the 3-block row (phase drift).
+    for (const int pairs : {16384, 8192, 4096, 2048}) {
+        compare_moe_routes(c, a, pairs, 16, 768, "compiled", 2048, 128, 8, 0);
+    }
+    compare_moe_routes(c, a, 16384, 16, 2048, "compiled", 1536, 128, 8, 0);
 }
 
 }
@@ -743,6 +922,9 @@ int main() {
                                          "stream-K shapes");
             }
         }
+        compare_iq2s_async();
+        compare_iq3s_hyv3_async();
+        compare_q3k_hyv3_async();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "GGUF MMQ BF16 store: " << error.what() << '\n';

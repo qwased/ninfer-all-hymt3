@@ -32,6 +32,54 @@ __device__ __forceinline__ unsigned kv_cache_int8_half_pair(unsigned biased, __h
 inline constexpr int kKVCacheInt8HeadDim = 256;
 inline constexpr int kKVCacheInt8Group   = 64;
 inline constexpr int kKVCacheInt8Groups  = kKVCacheInt8HeadDim / kKVCacheInt8Group;
+// HYV3's D128 cache uses the same G64 code and scale representation with two groups. Its key and
+// query rows use a normalized H128 transform. Keep these indices separate from the established
+// D256 route so existing callers retain their exact strides and arithmetic.
+inline constexpr int kKVCacheInt8D128HeadDim = 128;
+inline constexpr int kKVCacheInt8D128Groups = kKVCacheInt8D128HeadDim / kKVCacheInt8Group;
+
+__device__ __forceinline__ void normalized_hadamard_d128_inplace(float (&values)[4], int lane) {
+    constexpr unsigned FullMask = 0xffffffffu;
+#pragma unroll
+    for (int stride = 1; stride <= 16; stride <<= 1) {
+#pragma unroll
+        for (int column = 0; column < 4; ++column) {
+            const float value = values[column];
+            const float peer = __shfl_xor_sync(FullMask, value, stride);
+            values[column] = (lane & stride) == 0 ? __fadd_rn(value, peer) : __fsub_rn(peer, value);
+        }
+    }
+    // The four warp-distributed H32 columns form an H4 butterfly.
+#pragma unroll
+    for (int span = 1; span < 4; span <<= 1) {
+#pragma unroll
+        for (int base = 0; base < 4; base += 2 * span) {
+#pragma unroll
+            for (int offset = 0; offset < span; ++offset) {
+                const float low = values[base + offset];
+                const float high = values[base + offset + span];
+                values[base + offset] = __fadd_rn(low, high);
+                values[base + offset + span] = __fsub_rn(low, high);
+            }
+        }
+    }
+#pragma unroll
+    for (float& value : values) { value = __fmul_rn(value, 0x1.6a09e6p-4f); }
+}
+
+__device__ __forceinline__ std::int64_t
+kv_cache_int8_d128_code_index(int physical_page, int kv_head, int d, int page_offset,
+                              int kv_heads) {
+    return paged_kv_element_offset<kKVCacheInt8D128HeadDim>(physical_page, kv_head, page_offset, d,
+                                                           kv_heads);
+}
+
+__device__ __forceinline__ std::int64_t
+kv_cache_int8_d128_scale_index(int physical_page, int kv_head, int group, int page_offset,
+                               int kv_heads) {
+    return paged_kv_element_offset<kKVCacheInt8D128Groups>(physical_page, kv_head, page_offset,
+                                                          group, kv_heads);
+}
 
 __device__ __forceinline__ std::int64_t kv_cache_int8_quant_code_index(int physical_page,
                                                                        int kv_head, int d,

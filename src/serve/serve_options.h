@@ -110,6 +110,8 @@ struct ServeOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    // HYV3: MiB of KV pool held for the shared 64-token prefix cache (default 0: off).
+    std::uint32_t prefix_cache_mib = 0;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

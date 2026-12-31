@@ -40,14 +40,28 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
 }
 
 bool parse_one_call(std::string_view region, const ToolCallOutputContract& contract,
-                    GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
-    const std::size_t first = region.find(kHy4KeyOpen);
+                    GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics, bool hyv3) {
+    const std::string_view key_open = hyv3 ? "<arg_key>" : kHy4KeyOpen;
+    const std::string_view key_close = hyv3 ? "</arg_key>" : kHy4KeyClose;
+    const std::string_view value_open = hyv3 ? "<arg_value>" : kHy4ValueOpen;
+    const std::string_view value_close = hyv3 ? "</arg_value>" : kHy4ValueClose;
+    const std::size_t first = region.find(key_open);
     std::string_view name   = region.substr(0, first);
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front())) != 0) {
         name.remove_prefix(1);
     }
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())) != 0) {
         name.remove_suffix(1);
+    }
+    if (hyv3) {
+        const std::size_t sep = name.find("<tool_sep>");
+        if (sep == std::string_view::npos) { return false; }
+        for (char byte : name.substr(sep + std::string_view("<tool_sep>").size())) {
+            if (std::isspace(static_cast<unsigned char>(byte)) == 0) { return false; }
+        }
+        name = name.substr(0, sep);
+        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())) != 0)
+            name.remove_suffix(1);
     }
     if (name.empty() || name.find('<') != std::string_view::npos) { return false; }
     std::vector<std::pair<std::string_view, std::string_view>> arguments;
@@ -56,8 +70,8 @@ bool parse_one_call(std::string_view region, const ToolCallOutputContract& contr
         skip_space(region, at);
         if (at == region.size()) { break; }
         std::string_view key, value;
-        if (!take_tagged(region, at, kHy4KeyOpen, kHy4KeyClose, key) ||
-            !take_tagged(region, at, kHy4ValueOpen, kHy4ValueClose, value) || key.empty()) {
+        if (!take_tagged(region, at, key_open, key_close, key) ||
+            !take_tagged(region, at, value_open, value_close, value) || key.empty()) {
             return false;
         }
         arguments.emplace_back(key, value);
@@ -68,25 +82,29 @@ bool parse_one_call(std::string_view region, const ToolCallOutputContract& contr
 
 } // namespace
 
-Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer) {
+Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer, bool hyv3) {
     Hy4Markers out;
-    out.think_open  = single_token(tokenizer, kHy4ThinkOpen);
-    out.think_close = single_token(tokenizer, kHy4ThinkClose);
-    out.calls_open  = single_token(tokenizer, kHy4CallsOpen);
+    out.hyv3 = hyv3;
+    out.think_open  = single_token(tokenizer, hyv3 ? "<think>" : kHy4ThinkOpen);
+    out.think_close = single_token(tokenizer, hyv3 ? "</think>" : kHy4ThinkClose);
+    out.calls_open  = single_token(tokenizer, hyv3 ? "<tool_calls>" : kHy4CallsOpen);
     return out;
 }
 
 bool parse_hy4_calls(std::string_view region, const ToolCallOutputContract& contract,
-                     std::vector<GeneratedToolCall>& out, ToolCallParseDiagnostics& diagnostics) {
+                     std::vector<GeneratedToolCall>& out, ToolCallParseDiagnostics& diagnostics,
+                     bool hyv3) {
+    const std::string_view call_open = hyv3 ? "<tool_call>" : kHy4CallOpen;
+    const std::string_view call_close = hyv3 ? "</tool_call>" : kHy4CallClose;
     std::vector<GeneratedToolCall> parsed;
     std::size_t at = 0;
     for (;;) {
         skip_space(region, at);
         if (at == region.size()) { break; }
         std::string_view body;
-        if (!take_tagged(region, at, kHy4CallOpen, kHy4CallClose, body)) { return false; }
+        if (!take_tagged(region, at, call_open, call_close, body)) { return false; }
         GeneratedToolCall call;
-        if (!parse_one_call(body, contract, call, diagnostics)) { return false; }
+        if (!parse_one_call(body, contract, call, diagnostics, hyv3)) { return false; }
         parsed.push_back(std::move(call));
     }
     if (parsed.empty()) { return false; }
@@ -94,52 +112,56 @@ bool parse_hy4_calls(std::string_view region, const ToolCallOutputContract& cont
     return true;
 }
 
-Hy4ToolCallDecoder::Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract)
-    : contract_(std::move(contract)) {
+Hy4ToolCallDecoder::Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
+                                       bool hyv3)
+    : contract_(std::move(contract)), hyv3_(hyv3) {
     if (contract_ == nullptr || contract_->forced_tool_name.empty()) { return; }
-    region_                  = std::string(kHy4CallOpen) + contract_->forced_tool_name;
+    region_ = (hyv3_ ? std::string("<tool_call>") : std::string(kHy4CallOpen)) +
+              contract_->forced_tool_name + (hyv3_ ? "<tool_sep>\n" : "");
     seeded_bytes_            = region_.size();
     in_block_                = true;
     diagnostics_.marker_seen = true;
 }
 
 std::string Hy4ToolCallDecoder::feed(std::string_view text) {
+    const std::string_view calls_open = hyv3_ ? "<tool_calls>" : kHy4CallsOpen;
+    const std::string_view calls_close = hyv3_ ? "</tool_calls>" : kHy4CallsClose;
     std::string published;
     pending_.append(text);
     for (;;) {
         if (!in_block_) {
-            const std::size_t open = pending_.find(kHy4CallsOpen);
+            const std::size_t open = pending_.find(calls_open);
             if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kHy4CallsOpen);
+                const std::size_t hold = partial_suffix(pending_, calls_open);
                 published.append(pending_, 0, pending_.size() - hold);
                 pending_.erase(0, pending_.size() - hold);
                 return published;
             }
             published.append(pending_, 0, open);
-            pending_.erase(0, open + kHy4CallsOpen.size());
+            pending_.erase(0, open + calls_open.size());
             in_block_                = true;
             diagnostics_.marker_seen = true;
             region_.clear();
             seeded_bytes_ = 0;
         }
-        const std::size_t close = pending_.find(kHy4CallsClose);
+        const std::size_t close = pending_.find(calls_close);
         if (close == std::string::npos) {
-            const std::size_t hold = partial_suffix(pending_, kHy4CallsClose);
+            const std::size_t hold = partial_suffix(pending_, calls_close);
             region_.append(pending_, 0, pending_.size() - hold);
             pending_.erase(0, pending_.size() - hold);
             return published;
         }
         region_.append(pending_, 0, close);
-        pending_.erase(0, close + kHy4CallsClose.size());
+        pending_.erase(0, close + calls_close.size());
         in_block_ = false;
         const std::size_t before = calls_.size();
-        if (parse_hy4_calls(region_, *contract_, calls_, diagnostics_)) {
+        if (parse_hy4_calls(region_, *contract_, calls_, diagnostics_, hyv3_)) {
             diagnostics_.structured_call_count += calls_.size() - before;
         } else {
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { published.append(kHy4CallsOpen); }
+            if (seeded_bytes_ == 0) { published.append(calls_open); }
             published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kHy4CallsClose);
+            published.append(calls_close);
         }
         region_.clear();
         seeded_bytes_ = 0;
@@ -151,16 +173,17 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
     if (in_block_) {
         region_.append(pending_);
         std::string closed_region = region_;
-        if (seeded_bytes_ != 0 && closed_region.find(kHy4CallClose) == std::string::npos) {
-            closed_region.append(kHy4CallClose);
+        const std::string_view call_close = hyv3_ ? "</tool_call>" : kHy4CallClose;
+        if (seeded_bytes_ != 0 && closed_region.find(call_close) == std::string::npos) {
+            closed_region.append(call_close);
         }
         const std::size_t before = calls_.size();
-        if (parse_hy4_calls(closed_region, *contract_, calls_, diagnostics_)) {
+        if (parse_hy4_calls(closed_region, *contract_, calls_, diagnostics_, hyv3_)) {
             diagnostics_.structured_call_count += calls_.size() - before;
             if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
         } else {
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kHy4CallsOpen); }
+            if (seeded_bytes_ == 0) { out.content.append(hyv3_ ? "<tool_calls>" : kHy4CallsOpen); }
             out.content.append(region_, seeded_bytes_, std::string::npos);
         }
     } else {

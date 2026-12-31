@@ -61,7 +61,7 @@ T* device(std::size_t n) {
 }
 
 int run_case(gguf::GgmlType type, const char* name, int width, int pairs, int experts,
-             std::uint32_t seed, bool extremes) {
+             std::uint32_t seed, bool extremes, bool a4 = true) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::vector<float> gu(std::size_t(pairs) * 2 * width);
@@ -83,7 +83,7 @@ int run_case(gguf::GgmlType type, const char* name, int width, int pairs, int ex
     const std::size_t routing_bytes = gguf::moe_routing_bytes(experts, pairs);
     auto* d_routing                 = device<std::uint8_t>(routing_bytes);
     const std::size_t bytes         = gguf::moe_matrix_activation_bytes(width, pairs);
-    const auto plan                 = gguf::moe_matrix_activation(type, width, true);
+    const auto plan                 = gguf::moe_matrix_activation(type, width, a4);
     auto* d_two  = device<std::uint8_t>(bytes);
     auto* d_one  = device<std::uint8_t>(bytes);
     check(cudaMemcpy(d_gu, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "copy gu");
@@ -137,12 +137,16 @@ int main() {
     int failures = 0;
     try {
         for (const Type& t : types) {
-            // Inkling 2's, Gemma 4 26B's and DeepSeek's widths, and a width of one 32-value block
-            // past a 256-value step.
-            for (const int width : {1152, 704, 2048, 288}) {
+            // Inkling 2's, Gemma 4 26B's, DeepSeek's and HY-MT3's widths, and a width of one
+            // 32-value block past a 256-value step.
+            for (const int width : {1152, 704, 2048, 288, 768}) {
                 failures += run_case(t.type, t.name, width, 517, 128, 1234u + width, false);
             }
             failures += run_case(t.type, t.name, 704, 64, 8, 99u, true);
+            // HY-MT3's routed expert: width 768, a matrix product's pairs of a wide prompt, and
+            // the down product's own plan (a4 = false), which two of its routes quantize with.
+            failures += run_case(t.type, t.name, 768, 4096, 128, 4321u, false, false);
+            failures += run_case(t.type, t.name, 768, 128, 128, 4322u, true, false);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

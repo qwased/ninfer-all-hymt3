@@ -1,7 +1,7 @@
 #include "ninfer/ops/kv_cache_append.h"
 
 #include "ops/kv_cache/append/launch.h"
-#include "ops/kv_cache/d256_profile.h"
+#include "ops/kv_cache/full_view.h"
 
 #include <cstdint>
 #include <limits>
@@ -12,7 +12,6 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kHeadDim       = 128;
-constexpr std::int32_t kFullHeadDim   = 256;
 constexpr const char* kAppendOp       = "kv_cache_append";
 constexpr const char* kPrefixAppendOp = "kv_cache_append_prefix";
 
@@ -28,106 +27,6 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
         throw std::invalid_argument(std::string(op) + ": " + name +
                                     " must be contiguous and non-null");
     }
-}
-
-std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv_heads) {
-    const D256KVCacheProfile profile = d256_kv_cache_profile(cache.storage);
-    if (cache.num_kv_heads != kv_heads || cache.head_dim != kFullHeadDim) {
-        throw std::invalid_argument("kv_cache_append: invalid cache geometry or dtype");
-    }
-
-    const std::int32_t physical_pages = cache.k_pages.ne[3];
-    const std::int32_t logical_pages  = cache.block_table.ne[0];
-    const std::int64_t capacity       = static_cast<std::int64_t>(logical_pages) * kPagedKVPageSize;
-    if (physical_pages <= 0 || logical_pages <= 0 ||
-        capacity > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument("kv_cache_append: invalid cache capacity");
-    }
-
-    if (cache.k_pages.dtype != profile.key_code_dtype ||
-        cache.v_pages.dtype != profile.value_code_dtype) {
-        throw std::invalid_argument("kv_cache_append: invalid cache code dtype");
-    }
-    require_shape(cache.k_pages, profile.key_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache k pages");
-    require_shape(cache.v_pages, profile.value_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache v pages");
-    require_contiguous_nonnull(cache.k_pages, kAppendOp, "cache k pages");
-    require_contiguous_nonnull(cache.v_pages, kAppendOp, "cache v pages");
-    if (cache.block_table.dtype != DType::I32) {
-        throw std::invalid_argument("kv_cache_append: block table must be I32");
-    }
-    require_shape(cache.block_table, logical_pages, 1, 1, 1, kAppendOp, "block table");
-    require_contiguous_nonnull(cache.block_table, kAppendOp, "block table");
-
-    if (cache.storage == KvCacheStorage::BFloat16 || cache.storage == KvCacheStorage::Float16) {
-        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument("kv_cache_append: 16-bit cache must not have scales");
-        }
-        return static_cast<std::uint32_t>(capacity);
-    }
-
-    if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
-        cache.v_scale_pages.dtype != profile.value_scale_dtype) {
-        throw std::invalid_argument("kv_cache_append: invalid cache scale dtype");
-    }
-    require_shape(cache.k_scale_pages, profile.scale_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache k scale pages");
-    require_shape(cache.v_scale_pages, profile.value_scale_leading_extent, kPagedKVPageSize,
-                  kv_heads,
-                  physical_pages, kAppendOp, "cache v scale pages");
-    require_contiguous_nonnull(cache.k_scale_pages, kAppendOp, "cache k scale pages");
-    require_contiguous_nonnull(cache.v_scale_pages, kAppendOp, "cache v scale pages");
-    return static_cast<std::uint32_t>(capacity);
-}
-
-std::uint32_t validate_full_batch_cache(const PagedKVBatchLayerView& cache,
-                                        std::int32_t kv_heads) {
-    const D256KVCacheProfile profile = d256_kv_cache_profile(cache.storage);
-    if (cache.storage == KvCacheStorage::Float16 || cache.num_kv_heads != kv_heads ||
-        cache.head_dim != kFullHeadDim) {
-        throw std::invalid_argument("kv_cache_append: invalid batched cache geometry or dtype");
-    }
-    const std::int32_t physical_pages = cache.k_pages.ne[3];
-    const std::int32_t logical_pages  = cache.block_tables.ne[0];
-    const std::int64_t capacity       = static_cast<std::int64_t>(logical_pages) * kPagedKVPageSize;
-    if (physical_pages <= 0 || logical_pages <= 0 || cache.block_tables.ne[1] <= 0 ||
-        capacity > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument("kv_cache_append: invalid batched cache capacity");
-    }
-    if (cache.k_pages.dtype != profile.key_code_dtype ||
-        cache.v_pages.dtype != profile.value_code_dtype) {
-        throw std::invalid_argument("kv_cache_append: invalid cache code dtype");
-    }
-    require_shape(cache.k_pages, profile.key_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache k pages");
-    require_shape(cache.v_pages, profile.value_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache v pages");
-    require_contiguous_nonnull(cache.k_pages, kAppendOp, "cache k pages");
-    require_contiguous_nonnull(cache.v_pages, kAppendOp, "cache v pages");
-    if (cache.block_tables.dtype != DType::I32) {
-        throw std::invalid_argument("kv_cache_append: block tables must be I32");
-    }
-    require_shape(cache.block_tables, logical_pages, cache.block_tables.ne[1], 1, 1, kAppendOp,
-                  "block tables");
-    require_contiguous_nonnull(cache.block_tables, kAppendOp, "block tables");
-    if (cache.storage == KvCacheStorage::BFloat16) {
-        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument("kv_cache_append: 16-bit cache must not have scales");
-        }
-        return static_cast<std::uint32_t>(capacity);
-    }
-    if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
-        cache.v_scale_pages.dtype != profile.value_scale_dtype) {
-        throw std::invalid_argument("kv_cache_append: invalid cache scale dtype");
-    }
-    require_shape(cache.k_scale_pages, profile.scale_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, kAppendOp, "cache k scale pages");
-    require_shape(cache.v_scale_pages, profile.value_scale_leading_extent, kPagedKVPageSize,
-                  kv_heads, physical_pages, kAppendOp, "cache v scale pages");
-    require_contiguous_nonnull(cache.k_scale_pages, kAppendOp, "cache k scale pages");
-    require_contiguous_nonnull(cache.v_scale_pages, kAppendOp, "cache v scale pages");
-    return static_cast<std::uint32_t>(capacity);
 }
 
 void require_vector_aligned(const Tensor& tensor, const char* name) {
@@ -238,13 +137,14 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     }
     const std::int32_t tokens = k.ne[2];
     if (tokens <= 0) { throw std::invalid_argument("kv_cache_append: T must be positive"); }
-    require_shape(k, kFullHeadDim, kv_heads, tokens, 1, kAppendOp, "k");
-    require_shape(v, kFullHeadDim, kv_heads, tokens, 1, kAppendOp, "v");
+    const auto head_dim = cache.head_dim;
+    require_shape(k, head_dim, kv_heads, tokens, 1, kAppendOp, "k");
+    require_shape(v, head_dim, kv_heads, tokens, 1, kAppendOp, "v");
     require_shape(positions, tokens, 1, 1, 1, kAppendOp, "positions");
     require_contiguous_nonnull(k, kAppendOp, "k");
     require_contiguous_nonnull(v, kAppendOp, "v");
     require_contiguous_nonnull(positions, kAppendOp, "positions");
-    const std::uint32_t capacity = validate_full_cache(cache, kv_heads);
+    const std::uint32_t capacity = detail::validate_full_kv_view(cache, kv_heads, kAppendOp);
     if (static_cast<std::uint32_t>(tokens) > capacity) {
         throw std::invalid_argument("kv_cache_append: T exceeds cache capacity");
     }
@@ -270,8 +170,9 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     if (width <= 0 || batch <= 0) {
         throw std::invalid_argument("kv_cache_append: W and B must be positive");
     }
-    require_shape(k, kFullHeadDim, kv_heads, width, batch, kAppendOp, "k");
-    require_shape(v, kFullHeadDim, kv_heads, width, batch, kAppendOp, "v");
+    const auto head_dim = cache.head_dim;
+    require_shape(k, head_dim, kv_heads, width, batch, kAppendOp, "k");
+    require_shape(v, head_dim, kv_heads, width, batch, kAppendOp, "v");
     require_shape(positions, width, batch, 1, 1, kAppendOp, "positions");
     require_shape(table_rows, batch, 1, 1, 1, kAppendOp, "table rows");
     require_contiguous_nonnull(k, kAppendOp, "k");
@@ -282,7 +183,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
         require_shape(valid_columns, batch, 1, 1, 1, kAppendOp, "valid columns");
         require_contiguous_nonnull(valid_columns, kAppendOp, "valid columns");
     }
-    if (static_cast<std::uint32_t>(width) > validate_full_batch_cache(cache, kv_heads)) {
+    if (static_cast<std::uint32_t>(width) > detail::validate_full_kv_view(cache, kv_heads, kAppendOp)) {
         throw std::invalid_argument("kv_cache_append: W exceeds cache capacity");
     }
     detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache,

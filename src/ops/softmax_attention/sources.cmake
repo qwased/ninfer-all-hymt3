@@ -1,5 +1,6 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/causal_softmax_attention.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/d128_attention.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/small_t.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/small_t.cpp"

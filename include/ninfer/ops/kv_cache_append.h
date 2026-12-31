@@ -22,7 +22,12 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 /**
  * Append every K/V row to single-sequence paged growing-cache storage.
  *
- * k/v are contiguous BF16 [256,1..4,T] and positions is contiguous sequential device I32 [T].
+ * D256 profiles take contiguous BF16 k/v [256,1..4,T], except Float16, which takes FP32, and
+ * positions is contiguous sequential device I32 [T]. BFloat16 and Int8Group64 also accept D128 rows
+ * as contiguous BF16 k/v [128,1..4,T] when cache.head_dim is 128. In INT8-G64 K is first
+ * transformed by the normalized H128 Hadamard and then quantized in two G64 groups. V is
+ * untransformed and quantized in two G64 groups. Its code planes are I8 [128,64,Hkv,Nphysical]
+ * and its scale planes are FP16 [2,64,Hkv,Nphysical].
  * Float16 storage instead requires FP32 k/v of the same shape and rounds each value directly
  * to IEEE binary16, nearest-even, once at append (including IEEE overflow and subnormals).
  * Both planes are FP16, without scales or key rotation; no BF16 intermediate is introduced.
@@ -129,9 +134,10 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 
 /**
  * Append the BF16 K/V columns of B sequences to batched paged storage of any 16-bit-input or
- * quantized D256 profile above except Float16.
+ * quantized D256 profile above except Float16, or the D128 BFloat16 or Int8Group64 profiles.
  *
- * k/v are contiguous BF16 [256,Hkv,W,B] with Hkv=1..4, positions contiguous device I32 [W,B],
+ * k/v are contiguous BF16 [256,Hkv,W,B] for D256 profiles or [128,Hkv,W,B] for D128
+ * BFloat16 and Int8Group64, with Hkv=1..4, positions contiguous device I32 [W,B],
  * table_rows contiguous device I32 [B], and valid_columns either empty (every column valid) or
  * contiguous device I32 [B]. For row b, columns i < min(max(valid_columns[b], 0), W) are stored at
  * positions[0,b] + i through table row table_rows[b], each in exactly the representation the

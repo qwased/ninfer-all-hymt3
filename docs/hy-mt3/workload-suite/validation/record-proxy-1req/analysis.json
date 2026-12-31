@@ -1,0 +1,377 @@
+{
+  "workload": {
+    "total_requests": 1,
+    "ok_requests": 1,
+    "stream_requests": 1,
+    "records_without_usage": 0,
+    "finish_reasons": {
+      "length": 1
+    },
+    "reasoning_responses": 0,
+    "peak_concurrency_stats": {
+      "n": 1,
+      "min": 1.0,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "avg": 1.0
+    },
+    "concurrency_buckets": {
+      "bs=1": 1
+    },
+    "prompt_tokens_stats": {
+      "n": 1,
+      "min": 753.0,
+      "p50": 753.0,
+      "p90": 753.0,
+      "p95": 753.0,
+      "p99": 753.0,
+      "max": 753.0,
+      "avg": 753.0
+    },
+    "completion_tokens_stats": {
+      "n": 1,
+      "min": 64.0,
+      "p50": 64.0,
+      "p90": 64.0,
+      "p95": 64.0,
+      "p99": 64.0,
+      "max": 64.0,
+      "avg": 64.0
+    },
+    "prefill_gt_2048": 0,
+    "cached_tokens_stats": {
+      "n": 1,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "avg": 0.0
+    },
+    "prompt_cache_hit_ratio": 0.0,
+    "ttft_stream_ms": {
+      "n": 1,
+      "min": 923.06,
+      "p50": 923.06,
+      "p90": 923.06,
+      "p95": 923.06,
+      "p99": 923.06,
+      "max": 923.06,
+      "avg": 923.06
+    },
+    "e2e_ms": {
+      "n": 1,
+      "min": 1382.37,
+      "p50": 1382.37,
+      "p90": 1382.37,
+      "p95": 1382.37,
+      "p99": 1382.37,
+      "max": 1382.37,
+      "avg": 1382.37
+    },
+    "e2e_tok_s": {
+      "n": 1,
+      "min": 46.3,
+      "p50": 46.3,
+      "p90": 46.3,
+      "p95": 46.3,
+      "p99": 46.3,
+      "max": 46.3,
+      "avg": 46.3
+    },
+    "decode_stream_tok_s": {
+      "n": 1,
+      "min": 137.16,
+      "p50": 137.16,
+      "p90": 137.16,
+      "p95": 137.16,
+      "p99": 137.16,
+      "max": 137.16,
+      "avg": 137.16
+    },
+    "itl_p95_ms": {
+      "n": 1,
+      "min": 7.77,
+      "p50": 7.77,
+      "p90": 7.77,
+      "p95": 7.77,
+      "p99": 7.77,
+      "max": 7.77,
+      "avg": 7.77
+    },
+    "itl_max_ms": {
+      "n": 1,
+      "min": 8.17,
+      "p50": 8.17,
+      "p90": 8.17,
+      "p95": 8.17,
+      "p99": 8.17,
+      "max": 8.17,
+      "avg": 8.17
+    },
+    "top_prefixes": [
+      {
+        "hash": "ca4b191daf",
+        "count": 1,
+        "preview": "你是一个轻小说翻译者，将下面的轻小说翻译成简体中文。要求翻译准确，译文流畅，尽量保持原文写作风格。要求人名和专有名词也要翻译成中文。既不要漏掉任何一句，也不要增加额外的说明。注意保持换行格式，译文的行"
+      }
+    ]
+  },
+  "system": {
+    "samples": 27,
+    "vram_used_mib": {
+      "n": 27,
+      "min": 14951.0,
+      "p50": 15017.0,
+      "p90": 15017.0,
+      "p95": 15017.0,
+      "p99": 15017.0,
+      "max": 15017.0,
+      "avg": 14992.56
+    },
+    "gpu_util_pct": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 50.0,
+      "avg": 1.85
+    },
+    "mem_util_pct": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 1.0,
+      "max": 29.0,
+      "avg": 1.11
+    },
+    "power_w": {
+      "n": 27,
+      "min": 12.83,
+      "p50": 27.46,
+      "p90": 57.35,
+      "p95": 61.81,
+      "p99": 99.76,
+      "max": 116.75,
+      "avg": 32.3
+    },
+    "temperature_c": {
+      "n": 27,
+      "min": 40.0,
+      "p50": 41.0,
+      "p90": 43.0,
+      "p95": 43.0,
+      "p99": 44.0,
+      "max": 46.0,
+      "avg": 41.3
+    },
+    "sm_clock_mhz": {
+      "n": 27,
+      "min": 195.0,
+      "p50": 195.0,
+      "p90": 3082.0,
+      "p95": 3082.0,
+      "p99": 3105.0,
+      "max": 3105.0,
+      "avg": 779.85
+    },
+    "mem_clock_mhz": {
+      "n": 27,
+      "min": 405.0,
+      "p50": 810.0,
+      "p90": 14301.0,
+      "p95": 14301.0,
+      "p99": 14301.0,
+      "max": 14301.0,
+      "avg": 4722.33
+    },
+    "pcie_rx_mbs": {
+      "n": 27,
+      "min": 0.01,
+      "p50": 1.55,
+      "p90": 62.24,
+      "p95": 64.37,
+      "p99": 71.49,
+      "max": 71.68,
+      "avg": 21.33
+    },
+    "pcie_tx_mbs": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.95,
+      "p90": 8.17,
+      "p95": 13.0,
+      "p99": 15.27,
+      "max": 22.81,
+      "avg": 3.17
+    },
+    "ram_avail_mib": {
+      "n": 27,
+      "min": 25793.0,
+      "p50": 28161.0,
+      "p90": 28617.0,
+      "p95": 28656.0,
+      "p99": 28676.0,
+      "max": 28682.0,
+      "avg": 27567.22
+    },
+    "ram_total_mib": {
+      "n": 27,
+      "min": 48893.0,
+      "p50": 48893.0,
+      "p90": 48893.0,
+      "p95": 48893.0,
+      "p99": 48893.0,
+      "max": 48893.0,
+      "avg": 48893.0
+    },
+    "commit_used_mib": {
+      "n": 27,
+      "min": 39339.0,
+      "p50": 39937.0,
+      "p90": 42431.0,
+      "p95": 42463.0,
+      "p99": 42471.0,
+      "max": 42497.0,
+      "avg": 40534.7
+    },
+    "commit_limit_mib": {
+      "n": 27,
+      "min": 69373.0,
+      "p50": 69373.0,
+      "p90": 69373.0,
+      "p95": 69373.0,
+      "p99": 69373.0,
+      "max": 69373.0,
+      "avg": 69373.0
+    },
+    "ninfer:peak_active_requests": {
+      "n": 27,
+      "min": 1.0,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "avg": 1.0
+    },
+    "ninfer:peak_occupied_kv_pages": {
+      "n": 27,
+      "min": 1.0,
+      "p50": 13.0,
+      "p90": 13.0,
+      "p95": 13.0,
+      "p99": 13.0,
+      "max": 13.0,
+      "avg": 8.56
+    },
+    "ninfer:peak_active_kv_tokens": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 816.0,
+      "p90": 816.0,
+      "p95": 816.0,
+      "p99": 816.0,
+      "max": 816.0,
+      "avg": 490.59
+    },
+    "ninfer:active_kv_tokens": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "avg": 0.0
+    },
+    "ninfer:requests_admitted": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 1.0,
+      "avg": 0.04
+    },
+    "llamacpp:kv_cache_tokens": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 832.0,
+      "avg": 30.81
+    },
+    "llamacpp:requests_processing": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 1.0,
+      "avg": 0.04
+    },
+    "llamacpp:requests_deferred": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "avg": 0.0
+    },
+    "llamacpp:n_busy_slots_per_decode": {
+      "n": 27,
+      "min": 1.0,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "avg": 1.0
+    },
+    "llamacpp:kv_cache_usage_ratio": {
+      "n": 27,
+      "min": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.03,
+      "avg": 0.0
+    },
+    "server_counter_deltas": {
+      "ninfer:requests_total": 1.0,
+      "ninfer:requests_failed_total": 0.0,
+      "ninfer:requests_rejected_total": 0.0,
+      "ninfer:engine_recoveries_total": 0.0,
+      "ninfer:kv_lease_cut_requests_total": 0.0,
+      "ninfer:prefix_cache_hit_tokens_total": 0.0,
+      "ninfer:reused_prompt_tokens_total": 0.0,
+      "llamacpp:prompt_tokens_total": 753.0,
+      "llamacpp:prompt_seconds_total": 0.920451,
+      "llamacpp:tokens_predicted_total": 63.0,
+      "llamacpp:tokens_predicted_seconds_total": 0.458792,
+      "llamacpp:n_decode_total": 63.0
+    },
+    "server_decode_tok_s": 137.32,
+    "server_prefill_tok_s": 818.08
+  },
+  "recommendations": [
+    "有 1 条请求以 length 结束。最新调优协议要求客户端显式传 max_tokens=1024；若客户端省略上限，翻译服务应设置 --default-max-tokens 1024。省略且未设默认值时 NInfer 按 (31,232 / 12) 推导输出预算，历史上会出现 6/24 条提前截断。",
+    "提示缓存命中率/前缀复用为 0.0%；最新 HYV3 调优配置关闭前缀留存，这是预期行为，不是性能缺陷。"
+  ]
+}

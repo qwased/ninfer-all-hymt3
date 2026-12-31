@@ -79,6 +79,12 @@ private:
 };
 [[nodiscard]] bool gguf_columns_alone();
 
+// Test-visible route probe: the number of gguf_project calls on this thread that took the wide
+// vector form at exactly `columns` since the last reset. Only the wide path increments it; a
+// Program test uses it to assert that the K/V products really entered that branch.
+[[nodiscard]] std::uint64_t gguf_wide_vector_calls(std::int32_t columns) noexcept;
+void reset_gguf_wide_vector_calls() noexcept;
+
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, transposed where

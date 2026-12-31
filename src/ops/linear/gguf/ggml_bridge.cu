@@ -2,9 +2,11 @@
 // activation quantizers follow ggml's q8_1, reading BF16 and optionally gathering the input columns.
 
 #include "ggml_bridge.h"
+#include "ggml_bridge_compact.cuh"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
 #include "matrix_activation.cuh"
+#include "moe_sort_body.cuh"
 #include "q8_1_value.cuh"
 
 #include "../../common/device_tier.h"
@@ -42,8 +44,6 @@ namespace detail {
 // The matrix kernel's activation carries one block_q8_1_mmq per 128 values per column; ggml
 // over-reads up to one widest column tile past the end, so the plane keeps that much slack.
 inline constexpr std::size_t kMatrixActivationSlack = 128 * sizeof(block_q8_1_mmq);
-// MoeRouting lists the matrix kernel's work for each of the column tiles (kMatrixColumnTiles).
-inline constexpr int kMoeTileWidths = 4;
 
 const DeviceFacts& device_facts() {
     static std::array<DeviceFacts, 16> facts{};
@@ -208,7 +208,11 @@ struct PickPrep {
 // any pair (MoeRouting::tiles). With `small_active` (moe_sort_routes_split), the experts with 1 to
 // `vector_pairs` pairs are listed there as well, and the column tiles of the others in
 // `large_tiles`.
-constexpr int kSortThreads = 1024;
+constexpr int kSortThreads      = 1024;
+constexpr int kSmallSortThreads = 256;
+// A decode-sized grouping (up to 32 tokens of eight pairs) fills at most 256 pairs; its block
+// does not pay for 1024 threads' barriers and block setup. Wider calls keep the 1024-thread block.
+constexpr int kSortPairsBoundary = 256;
 static_assert(sizeof(kMatrixColumnTiles) / sizeof(int) == kMoeTileWidths &&
                   kMatrixColumnTiles[0] == 16 && kMatrixColumnTiles[1] == 32 &&
                   kMatrixColumnTiles[2] == 64 && kMatrixColumnTiles[3] == 128,
@@ -218,7 +222,8 @@ int moe_tile_capacity(int experts, int pairs) {
     return (pairs + kMatrixColumnTiles[0] - 1) / kMatrixColumnTiles[0] + std::min(experts, pairs);
 }
 
-__launch_bounds__(kSortThreads) __global__
+template <int Threads>
+__launch_bounds__(Threads) __global__
     void moe_sort_kernel(const std::int32_t* __restrict__ ids, int pairs, int experts,
                          std::int32_t* __restrict__ bounds, std::int32_t* __restrict__ sorted,
                          std::int32_t* __restrict__ active,
@@ -228,90 +233,9 @@ __launch_bounds__(kSortThreads) __global__
                          std::int32_t* __restrict__ small_count,
                          std::int32_t* __restrict__ large_tile_count,
                          std::int32_t* __restrict__ large_tiles) {
-    extern __shared__ int shared[];
-    const bool split = small_active != nullptr; // uniform over the block
-    int* count  = shared;
-    int* cursor = shared + experts;
-    for (int e = threadIdx.x; e < experts; e += blockDim.x) { count[e] = 0; }
-    __syncthreads();
-    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const int e = ids[p];
-        if (e >= 0 && e < experts) { atomicAdd(count + e, 1); }
-    }
-    __syncthreads();
-    // Each thread owns a run of consecutive experts; two block scans give every run its first
-    // pair and its first active slot.
-    using Scan = cub::BlockScan<int, kSortThreads>;
-    __shared__ typename Scan::TempStorage scan;
-    const int per   = (experts + kSortThreads - 1) / kSortThreads;
-    const int first = threadIdx.x * per;
-    const auto small = [&](int e) { return count[e] != 0 && count[e] <= vector_pairs; };
-    int owned = 0, used = 0, few = 0;
-    for (int e = first; e < min(first + per, experts); ++e) {
-        owned += count[e];
-        used += count[e] != 0;
-        few += split && small(e);
-    }
-    int run = 0, listed = 0, listed_total = 0, small_at = 0, small_total = 0;
-    Scan(scan).ExclusiveSum(owned, run);
-    __syncthreads();
-    Scan(scan).ExclusiveSum(used, listed, listed_total);
-    if (split) {
-        __syncthreads();
-        Scan(scan).ExclusiveSum(few, small_at, small_total);
-    }
-    for (int e = first; e < min(first + per, experts); ++e) {
-        bounds[e] = run;
-        cursor[e] = run;
-        run += count[e];
-        if (count[e] != 0) { active[listed++] = e; }
-        if (split && small(e)) { small_active[small_at++] = e; }
-    }
-    if (threadIdx.x == kSortThreads - 1) {
-        bounds[experts] = run;
-        *active_count   = listed_total;
-        if (split) { *small_count = small_total; }
-    }
-    // Each width's tiles: a scan over the runs of how many tiles their experts' pairs fill.
-#pragma unroll 1
-    for (int w = 0; w < kMoeTileWidths; ++w) {
-        const int width = 16 << w;
-        int filled = 0, large = 0;
-        for (int e = first; e < min(first + per, experts); ++e) {
-            const int n = (count[e] + width - 1) / width;
-            filled += n;
-            large += split && count[e] > vector_pairs ? n : 0;
-        }
-        int at = 0, total = 0;
-        __syncthreads();
-        Scan(scan).ExclusiveSum(filled, at, total);
-        std::int32_t* list = tiles + std::int64_t(w) * tile_capacity;
-        for (int e = first; e < min(first + per, experts); ++e) {
-            for (int tile = 0; tile * width < count[e]; ++tile) { list[at++] = e | tile << 16; }
-        }
-        if (threadIdx.x == kSortThreads - 1) { tile_count[w] = total; }
-        if (split) {
-            int large_at = 0, large_total = 0;
-            __syncthreads();
-            Scan(scan).ExclusiveSum(large, large_at, large_total);
-            std::int32_t* large_list = large_tiles + std::int64_t(w) * tile_capacity;
-            for (int e = first; e < min(first + per, experts); ++e) {
-                if (count[e] <= vector_pairs) { continue; }
-                for (int tile = 0; tile * width < count[e]; ++tile) {
-                    large_list[large_at++] = e | tile << 16;
-                }
-            }
-            if (threadIdx.x == kSortThreads - 1) { large_tile_count[w] = large_total; }
-        }
-    }
-    __syncthreads();
-    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const int e = ids[p];
-        if (e >= 0 && e < experts) { sorted[atomicAdd(cursor + e, 1)] = p; }
-    }
-    // Positions past the kept pairs name pair 0, so a consumer that reads every position (the
-    // matrix activation's gather) reads a real column.
-    for (int p = bounds[experts] + threadIdx.x; p < pairs; p += blockDim.x) { sorted[p] = 0; }
+    detail::moe_sort_body<Threads>(ids, pairs, experts, bounds, sorted, active, active_count,
+                                   tile_count, tiles, tile_capacity, vector_pairs, small_active,
+                                   small_count, large_tile_count, large_tiles);
 }
 
 constexpr int kFastSortThreads = 128;
@@ -901,9 +825,20 @@ MoeSplitRouting sort_routes(const std::int32_t* ids, int pairs, int experts, int
     std::int32_t* small_count  = split ? small_active + experts : nullptr;
     std::int32_t* large_count  = split ? small_count + 1 : nullptr;
     std::int32_t* large_tiles  = split ? large_count + detail::kMoeTileWidths : nullptr;
-    detail::moe_sort_kernel<<<1, detail::kSortThreads, 2 * experts * sizeof(int), stream>>>(
-        ids, pairs, experts, bounds, sorted, active, active_count, tile_count, tiles, capacity,
-        vector_pairs, small_active, small_count, large_count, large_tiles);
+    // A decode-sized grouping fits a 256-thread block; wider calls keep the 1024-thread block.
+    // Both bodies are the same function, and every scan is an exact integer sum, so the output
+    // arrays are identical either way.
+    if (pairs <= detail::kSortPairsBoundary) {
+        detail::moe_sort_kernel<detail::kSmallSortThreads>
+            <<<1, detail::kSmallSortThreads, 2 * experts * sizeof(int), stream>>>(
+                ids, pairs, experts, bounds, sorted, active, active_count, tile_count, tiles,
+                capacity, vector_pairs, small_active, small_count, large_count, large_tiles);
+    } else {
+        detail::moe_sort_kernel<detail::kSortThreads>
+            <<<1, detail::kSortThreads, 2 * experts * sizeof(int), stream>>>(
+                ids, pairs, experts, bounds, sorted, active, active_count, tile_count, tiles,
+                capacity, vector_pairs, small_active, small_count, large_count, large_tiles);
+    }
     detail::check(cudaGetLastError(), "moe routing launch");
     MoeSplitRouting out;
     out.all    = MoeRouting{bounds, sorted, active, active_count, tile_count, tiles, capacity};
@@ -1116,6 +1051,7 @@ void moe_vector_product(GgmlType type, const MoeTable& table, const MoeRouting& 
     args.weights    = out.weights;
     args.gate       = out.gate;
     args.activation = static_cast<int>(out.activation);
+    if (detail::compact_expert_product(type, args, max_active, chunk, stream)) { return; }
     detail::moe_launcher(type)(args, max_active, chunk, false, stream);
 }
 
@@ -1127,6 +1063,7 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
     auto args       = moe_args(gate, &up, routing, column_group, 1, activation, columns);
     args.out_bf16   = out;
     args.activation = static_cast<int>(gate_activation);
+    if (detail::compact_expert_product(type, args, max_active, chunk, stream)) { return; }
     detail::moe_launcher(type)(args, max_active, chunk, true, stream);
 }
 

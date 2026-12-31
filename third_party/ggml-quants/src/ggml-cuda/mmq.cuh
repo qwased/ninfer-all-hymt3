@@ -938,6 +938,9 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_async_row_bytes(const ggm
         case GGML_TYPE_IQ4_NL: return 8 * 18;
         case GGML_TYPE_Q4_K:   return 144;
         case GGML_TYPE_Q5_K:   return 176;
+        case GGML_TYPE_IQ2_S:  return 96; // 82-byte block covered by a 16B-aligned 96-byte span
+        case GGML_TYPE_IQ3_S:  return 128; // NInfer: 110-byte block in a 16B-aligned 128-byte span
+        case GGML_TYPE_Q3_K:   return 128; // NInfer: 110-byte block in a 16B-aligned 128-byte span
         case GGML_TYPE_NVFP4:  return 4 * 36;
         default:               return 0;
     }
@@ -952,11 +955,22 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_async_word(const ggml_typ
 
 // Whether the loop stages `type` in copies of `word` bytes: its own word, or 4.
 static constexpr __host__ __device__ bool ggml_cuda_mmq_async_word_supported(const ggml_type type, const int word) {
+    if (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ||
+        type == GGML_TYPE_Q3_K) { // NInfer: padded spans are 16B copies
+        return word == 16;
+    }
     return ggml_cuda_mmq_async_row_bytes(type) != 0 && (word == ggml_cuda_mmq_async_word(type) || word == 4);
 }
 
 static constexpr __host__ __device__ bool ggml_cuda_mmq_async_tiles_supported(
         const ggml_type type, const int J, const bool fallback) {
+    if (type == GGML_TYPE_IQ3_S) { // NInfer: J=64's 2->1 occupancy loss is not worth it
+        return ggml_cuda_mmq_async_row_bytes(type) != 0 && J == 128 && !fallback;
+    }
+    if (type == GGML_TYPE_Q3_K) { // NInfer: verified at the bridge's four column tiles only
+        return ggml_cuda_mmq_async_row_bytes(type) != 0 &&
+               (J == 16 || J == 32 || J == 64 || J == 128) && !fallback;
+    }
     return ggml_cuda_mmq_async_row_bytes(type) != 0 && J % 16 == 0 && J <= 128 && !fallback;
 }
 
@@ -985,11 +999,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_y(int * tile_y, 
 // row order with no gaps: load_tiles then reads x_raw as a matrix of row stride ITER_K / qk blocks.
 template <ggml_type type, int I, int nthreads, int word>
 static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
-        int * x_raw, const char * __restrict__ x, const int kbx0, const int stride) {
+        int * x_raw, const char * __restrict__ x, const int kbx0, const int stride,
+        const int i_max) {
     constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int bs         = ggml_cuda_type_traits<type>::bs;
     constexpr int row_bytes  = ggml_cuda_mmq_async_row_bytes(type);
-    static_assert(row_bytes % word == 0 && row_bytes == bs * (MMQ_ITER_K / ggml_cuda_type_traits<type>::qk),
+    static_assert(row_bytes % word == 0 &&
+                      (type == GGML_TYPE_IQ2_S
+                           ? (word == 16 && row_bytes == 96 && bs == 82)
+                           : (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q3_K)
+                                 ? (word == 16 && row_bytes == 128 && bs == 110) // NInfer
+                                 : row_bytes == bs * (MMQ_ITER_K / ggml_cuda_type_traits<type>::qk)),
                   "an async row is MMQ_ITER_K values in whole words");
     constexpr int row_chunks = row_bytes / word;
     constexpr int chunks     = I * row_chunks;
@@ -1002,7 +1022,26 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
             const int i = l / row_chunks;
             const char * row = x + (int64_t(kbx0) + int64_t(i)*stride) * bs;
 
-            if constexpr (word == 16) {
+            if constexpr (type == GGML_TYPE_IQ2_S) {
+                const uintptr_t aligned_addr = reinterpret_cast<uintptr_t>(row) & ~uintptr_t(15);
+                cp_async_cg_16<0>(dst + l*16, reinterpret_cast<const char *>(aligned_addr) + (l - i*row_chunks)*16);
+            } else if constexpr (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q3_K) { // NInfer: 110B block in a 128B span
+                const uintptr_t aligned_addr = reinterpret_cast<uintptr_t>(row) & ~uintptr_t(15);
+                // The last row of the matrix has nothing after its 110 bytes: copy only the 16B
+                // chunks that cover that block (7 for the usual in-span offset 2), so no read
+                // leaves the allocation. Interior rows keep the full span; their tail lies in the
+                // next row's block.
+                int row_chunks_eff = row_chunks;
+                if (i == i_max && i_max < I) {
+                    const int delta = int(reinterpret_cast<uintptr_t>(row) & uintptr_t(15));
+                    row_chunks_eff = min(row_chunks, (delta + bs + 15) / 16);
+                }
+                const int c = l - i*row_chunks;
+                if (c < row_chunks_eff) {
+                    cp_async_cg_16<0>(dst + l*16,
+                                      reinterpret_cast<const char *>(aligned_addr) + c*16);
+                }
+            } else if constexpr (word == 16) {
                 cp_async_cg_16<0>(dst + l*16, row + (l - i*row_chunks)*16);
             } else if constexpr (word == 8) {
                 cp_async_ca_8(dst + l*8, row + (l - i*row_chunks)*8);
@@ -1062,13 +1101,49 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     if constexpr (async_tiles) { // NInfer
         int * tile_y_next = tile_x + I*ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
         int * x_raw       = tile_y_next + J*MMQ_TILE_Y_K;
+        uint32_t * iq2s_grid_smem = nullptr;
+        uint32_t * iq3s_grid_smem = nullptr; // NInfer: IQ3_S's 512-entry grid, 2 KB
 
-        ggml_cuda_mmq_stage_tile_x<type, I, nwarps * warp_size, async_tiles>(x_raw, x, offset_x + kb0_start, stride_row_x);
+        ggml_cuda_mmq_stage_tile_x<type, I, nwarps * warp_size, async_tiles>(
+            x_raw, x, offset_x + kb0_start, stride_row_x, tile_x_max_i);
         ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_start * qk / ne_block) * sz);
+        if constexpr (type == GGML_TYPE_IQ2_S) {
+            iq2s_grid_smem = reinterpret_cast<uint32_t *>(x_raw) + I * (ggml_cuda_mmq_async_row_bytes(type) / 4);
+#pragma unroll
+            for (int idx = threadIdx.y * warp_size + threadIdx.x; idx < 1024; idx += nwarps * warp_size) {
+                const uint64_t g = iq2s_grid[idx];
+                uint32_t sel = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    sel |= static_cast<uint32_t>(((g >> (8 * k)) & 0xFFu) >> 4) << (4 * k);
+                }
+                iq2s_grid_smem[idx] = sel;
+            }
+        }
+        if constexpr (type == GGML_TYPE_IQ3_S) { // NInfer: 2 KB grid LUT, no compression needed
+            iq3s_grid_smem = reinterpret_cast<uint32_t *>(x_raw) + I * (ggml_cuda_mmq_async_row_bytes(type) / 4);
+#pragma unroll
+            for (int idx = threadIdx.y * warp_size + threadIdx.x; idx < 512; idx += nwarps * warp_size) {
+                iq3s_grid_smem[idx] = iq3s_grid[idx];
+            }
+        }
         cp_async_wait_all();
         __syncthreads();
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-            load_tiles((const char *) x_raw, tile_x, 0, tile_x_max_i, blocks_per_iter);
+            if constexpr (type == GGML_TYPE_IQ2_S) {
+                ggml_cuda_mmq_load_tiles_iq2_s_impl<type, J, fallback, true>(
+                    (const char *) x_raw, tile_x, offset_x + kb0, tile_x_max_i, blocks_per_iter, iq2s_grid_smem);
+            } else if constexpr (type == GGML_TYPE_IQ3_S) { // NInfer: padded 128B span
+                ggml_cuda_mmq_load_tiles_iq3_s_impl<type, J, fallback, true>(
+                    (const char *) x_raw, tile_x, offset_x + kb0, tile_x_max_i, blocks_per_iter,
+                    iq3s_grid_smem, stride_row_x);
+            } else if constexpr (type == GGML_TYPE_Q3_K) { // NInfer: padded 128B span
+                ggml_cuda_mmq_load_tiles_q3_K_impl<type, J, fallback, true>(
+                    (const char *) x_raw, tile_x, offset_x + kb0, tile_x_max_i, blocks_per_iter,
+                    stride_row_x);
+            } else {
+                load_tiles((const char *) x_raw, tile_x, 0, tile_x_max_i, blocks_per_iter);
+            }
             __syncthreads();
 
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y_next, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
@@ -1077,7 +1152,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             __syncthreads();
 
             const int kb0_next = kb0 + blocks_per_iter < kb0_stop ? kb0 + blocks_per_iter : kb0;
-            ggml_cuda_mmq_stage_tile_x<type, I, nwarps * warp_size, async_tiles>(x_raw, x, offset_x + kb0_next, stride_row_x);
+            ggml_cuda_mmq_stage_tile_x<type, I, nwarps * warp_size, async_tiles>(
+                x_raw, x, offset_x + kb0_next, stride_row_x, tile_x_max_i);
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
             vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K);
             cp_async_wait_all();
@@ -1596,7 +1672,9 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t nbs_y_padded = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
     const size_t nbs_async = async_tiles && ggml_cuda_mmq_async_tiles_supported(config.type, config.J, config.fallback) ?
-        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) : 0;
+        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) +
+        (config.type == GGML_TYPE_IQ2_S ? 1024 * sizeof(uint32_t) :
+         config.type == GGML_TYPE_IQ3_S ? 512 * sizeof(uint32_t) : 0) : 0; // NInfer: IQ3_S grid LUT
     return nbs_ids + nbs_x + nbs_y_padded + nbs_async;
 }
 

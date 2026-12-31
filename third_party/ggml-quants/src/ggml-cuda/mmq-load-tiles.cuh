@@ -690,12 +690,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_K(
-        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+// NInfer: Q3_K's 110-byte block lives in a 16B-aligned 128-byte span on the async path.
+// raw_padded selects the padded tile; phase_stride is the global row stride (blocks per row)
+// used only for the padded span's phase; `stride` is the smem/global row stride of the unpadded path.
+template <ggml_type type, int J, bool fallback, bool raw_padded = false>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_K_impl(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max,
+        const int stride, const int phase_stride = 0) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int span        = 128; // NInfer: == ggml_cuda_mmq_async_row_bytes(Q3_K)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     int   * x_qs = (int   *)  x_tile;
@@ -719,7 +725,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+        const int row_block = kbx0 + i*(raw_padded ? phase_stride : stride);
+        const block_q3_K * bxi = raw_padded
+            ? reinterpret_cast<const block_q3_K *>(
+                  x + int64_t(i)*span +
+                  ((static_cast<unsigned int>(row_block) * sizeof(block_q3_K)) & 15u))
+            : reinterpret_cast<const block_q3_K *>(x) + row_block;
 
         const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
         const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
@@ -750,7 +761,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+        const int row_block = kbx0 + i*(raw_padded ? phase_stride : stride);
+        const block_q3_K * bxi = raw_padded
+            ? reinterpret_cast<const block_q3_K *>(
+                  x + int64_t(i)*span +
+                  ((static_cast<unsigned int>(row_block) * sizeof(block_q3_K)) & 15u))
+            : reinterpret_cast<const block_q3_K *>(x) + row_block;
 
         const int ksc = threadIdx.x % 4;
 
@@ -786,11 +802,21 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+        const int row_block = kbx0 + i*(raw_padded ? phase_stride : stride);
+        const block_q3_K * bxi = raw_padded
+            ? reinterpret_cast<const block_q3_K *>(
+                  x + int64_t(i)*span +
+                  ((static_cast<unsigned int>(row_block) * sizeof(block_q3_K)) & 15u))
+            : reinterpret_cast<const block_q3_K *>(x) + row_block;
 
         x_df[i] = bxi->d;
     }
 #endif // !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)) || defined(AMD_WMMA_AVAILABLE)
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_K(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    ggml_cuda_mmq_load_tiles_q3_K_impl<type, J, fallback, false>(x, x_tile, kbx0, i_max, stride);
 }
 
 static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, const int ksc) {
@@ -1392,8 +1418,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_s(
-        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+template <ggml_type type, int J, bool fallback, bool raw_padded = false> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_s_impl(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride,
+        const uint32_t * __restrict__ grid_smem = nullptr) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -1419,25 +1446,39 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
+        const block_iq2_s * bxi = raw_padded
+            ? (const block_iq2_s *) (x + i*96 + ((static_cast<unsigned int>(kbx0) * sizeof(block_iq2_s)) & 15u))
+            : (const block_iq2_s *) x + kbx0 + i*stride;
 
         const int       qs_packed = get_int_b2(bxi->qs, kqsx);
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = static_cast<uint32_t>(get_int_b2(bxi->qs, QK_K/32 + kqsx));
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
-            const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+            const int g_idx = qs[l] | ((qh << (8-2*l)) & 0x300);
+            int g0;
+            int g1;
+            if constexpr (raw_padded) {
+                const uint32_t sel = grid_smem[g_idx];
+                g0 = __byte_perm(0x002B1908u, 0u, sel);
+                g1 = __byte_perm(0x002B1908u, 0u, sel >> 16);
+            } else {
+                const int * grid_pos = (const int *)(iq2s_grid + g_idx);
+                g0 = grid_pos[0];
+                g1 = grid_pos[1];
+            }
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t n0 = (signs_packed_32 >> (8*l))     & 0x0Fu;
+            const uint32_t n1 = (signs_packed_32 >> (8*l + 4)) & 0x0Fu;
+            const int signs0  = static_cast<int>(((n0 * 0x00204081u) & 0x01010101u) * 0xFFu);
+            const int signs1  = static_cast<int>(((n1 * 0x00204081u) & 0x01010101u) * 0xFFu);
 
-            const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+            const int grid_l = __vsub4(g0 ^ signs0, signs0);
+            const int grid_h = __vsub4(g1 ^ signs1, signs1);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1458,6 +1499,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_s(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    ggml_cuda_mmq_load_tiles_iq2_s_impl<type, J, fallback, false>(x, x_tile, kbx0, i_max, stride);
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_xxs(
@@ -1524,12 +1570,20 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s(
-        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+// NInfer: IQ3_S's 110-byte block lives in a 16B-aligned 128-byte span on the async path.
+// raw_padded selects the padded tile; grid_smem is the SMEM copy of iq3s_grid (512 entries).
+// phase_stride is the global row stride (blocks per row) used only for the padded span's phase;
+// `stride` is the smem/global row stride of the unpadded path.
+template <ggml_type type, int J, bool fallback, bool raw_padded = false>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s_impl(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max,
+        const int stride, const uint32_t * __restrict__ grid_smem = nullptr,
+        const int phase_stride = 0) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int span        = 128; // NInfer: == ggml_cuda_mmq_async_row_bytes(IQ3_S)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     int   * x_qs = (int   *)  x_tile;
@@ -1552,7 +1606,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq3_s * bxi = (const block_iq3_s *) x + kbx0 + i*stride;
+        const int row_block = kbx0 + i*(raw_padded ? phase_stride : stride);
+        const block_iq3_s * bxi = raw_padded
+            ? (const block_iq3_s *) (x + int64_t(i)*span +
+                  ((static_cast<unsigned int>(row_block) * sizeof(block_iq3_s)) & 15u))
+            : (const block_iq3_s *) x + row_block;
 
         const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
@@ -1564,9 +1622,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR3_S; ++l) {
-            const int2 grid_pos = make_int2(
-                iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
-                iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+            const int idx0 = qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100);
+            const int idx1 = qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100);
+            const int2 grid_pos = raw_padded
+                ? make_int2(static_cast<int>(grid_smem[idx0]), static_cast<int>(grid_smem[idx1]))
+                : make_int2(iq3s_grid[idx0], iq3s_grid[idx1]);
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
@@ -1591,6 +1651,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*(MMQ_TILE_NE_K/4) + i/4 + kqsx] = ls*d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    ggml_cuda_mmq_load_tiles_iq3_s_impl<type, J, fallback, false>(x, x_tile, kbx0, i_max, stride);
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq4_xs(

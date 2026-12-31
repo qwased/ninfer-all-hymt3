@@ -1008,6 +1008,14 @@ ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
+    if (architecture == Architecture::Hyv3) {
+        // HY-MT3's generation_config.json uses temperature 0.7 and no truncation.
+        sampling.thinking = {.temperature = 0.7F, .top_k = kSamplingTopKCap, .top_p = 1.0F,
+                             .min_p = 0.0F, .presence_penalty = 0.0F,
+                             .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Flint) {
         // Flint's generation_config.json, whether or not it reasons (it decides that itself).
         sampling.thinking      = {.temperature       = 1.0F,
@@ -1089,13 +1097,15 @@ public:
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
-                                        options.architecture != Architecture::Hy4Flash)),
+                                        options.architecture != Architecture::Hy4Flash &&
+                                        options.architecture != Architecture::Hyv3)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Hyv3        ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
@@ -1103,6 +1113,7 @@ public:
           progress_anchor_tokens(options.progress_anchor_tokens),
           grafts(std::move(options.grafts)), steering(std::move(options.steering)),
           loop_cd(options.loop_cd) {
+        hyv3 = options.architecture == Architecture::Hyv3;
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
@@ -1259,13 +1270,14 @@ public:
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
         }
-        if (options.architecture == Architecture::Hy4Flash) {
-            hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer));
+        if (options.architecture == Architecture::Hy4Flash || hyv3) {
+            hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer, hyv3));
             if (hy4->think_close < 0) {
-                throw std::invalid_argument("Hy4-Flash's tokenizer lacks its </think:opensource> marker");
+                throw std::invalid_argument("Hunyuan tokenizer lacks its reasoning close marker");
             }
             thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
-                                                          fi::kHy4ThinkClose, hy4->think_close);
+                                                          hyv3 ? "</think>" : fi::kHy4ThinkClose,
+                                                          hy4->think_close);
             return;
         }
         if (options.architecture == Architecture::DeepSeekV41) {
@@ -1354,6 +1366,7 @@ public:
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
+               : hyv3     ? fi::ToolCallSyntax::Hyv3
                : hy4      ? fi::ToolCallSyntax::Hy4
                           : fi::ToolCallSyntax::Qwen;
     }
@@ -1407,6 +1420,7 @@ public:
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
+    bool hyv3 = false;
 
     // A chat prompt that does not start in reasoning runs without LoopCD-Hidden; its states differ
     // from the same tokens' with it, so its cache identity does too. After assign_lora.

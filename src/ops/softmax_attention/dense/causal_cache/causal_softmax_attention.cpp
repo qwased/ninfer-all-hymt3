@@ -11,7 +11,9 @@
 #include "ops/common/device_tier.h"
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/d256_profile.h"
+#include "ops/kv_cache/full_view.h"
 #include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
+#include "ops/softmax_attention/dense/causal_cache/d128_attention.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/prompt_fast_plan.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_launch.h"
@@ -34,7 +36,6 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kHeadDim                      = 256;
-constexpr float kExpectedScale                       = 0.0625f;
 constexpr std::int32_t kMaximumVerifyTokens          = 16;
 constexpr std::int32_t kMaximumSingleRowVerifyTokens = 64;
 constexpr std::uint32_t kTwoChunkPromptVisibleKeys   = 512;
@@ -60,10 +61,31 @@ std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t wi
 }
 
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
-    if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        !causal_attention_geometry_supported(geometry.query_heads, geometry.kv_heads)) {
+    const bool d128 = geometry.head_dim == 128 &&
+                      causal_d128_geometry_supported(geometry.query_heads, geometry.kv_heads);
+    const bool d256 = geometry.head_dim == kHeadDim &&
+                      causal_attention_geometry_supported(geometry.query_heads,
+                                                          geometry.kv_heads);
+    if (!valid_attention_head_geometry(geometry) || (!d128 && !d256)) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
+}
+
+bool causal_d128_applies(AttentionHeadGeometry geometry, KvCacheStorage storage) {
+    return geometry.head_dim == 128 &&
+           (storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::BFloat16) &&
+           causal_d128_geometry_supported(geometry.query_heads, geometry.kv_heads);
+}
+
+bool d128_packs_query(KvCacheStorage storage, int width) {
+    return width == 1 && storage == KvCacheStorage::Int8Group64 && current_device_blackwell();
+}
+
+std::size_t d128_workspace_bytes(detail::D128Plan plan, int heads, int batch, int width,
+                                 KvCacheStorage storage) {
+    const auto partial = plan.bytes(heads, batch, width);
+    return d128_packs_query(storage, width)
+        ? partial + detail::D128Plan::packed_query_bytes(heads, batch) : partial;
 }
 
 // Whether a prompt-route launch over this cache runs the fast NVFP4 kernel: NVFP4-G16 storage on a
@@ -101,121 +123,20 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
-D256KVCacheProfile causal_cache_profile(KvCacheStorage storage) {
+D256KVCacheProfile causal_cache_profile(KvCacheStorage storage, std::int32_t head_dim) {
     if (storage == KvCacheStorage::Float16) {
         throw std::invalid_argument(
             "causal_softmax_attention: native FP16 KV is a sparse-attention profile");
     }
+    if (head_dim != kHeadDim) {
+        throw std::invalid_argument("causal_softmax_attention: unsupported KV-cache head dimension");
+    }
     return d256_kv_cache_profile(storage);
-}
-
-std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_heads, const char* op) {
-    const D256KVCacheProfile profile = causal_cache_profile(cache.storage);
-    if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or dtype");
-    }
-
-    const std::int32_t physical_pages = cache.k_pages.ne[3];
-    const std::int32_t logical_pages  = cache.block_table.ne[0];
-    const std::int64_t capacity       = static_cast<std::int64_t>(logical_pages) * kPagedKVPageSize;
-    if (physical_pages <= 0 || logical_pages <= 0 ||
-        capacity > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache capacity");
-    }
-
-    if (cache.k_pages.dtype != profile.key_code_dtype ||
-        cache.v_pages.dtype != profile.value_code_dtype) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache code dtype");
-    }
-    require_shape(cache.k_pages, profile.key_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache k pages");
-    require_shape(cache.v_pages, profile.value_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache v pages");
-    require_contiguous_nonnull(cache.k_pages, op, "cache k pages");
-    require_contiguous_nonnull(cache.v_pages, op, "cache v pages");
-    if (cache.block_table.dtype != DType::I32) {
-        throw std::invalid_argument(std::string(op) + ": block table must be I32");
-    }
-    require_shape(cache.block_table, logical_pages, 1, 1, 1, op, "block table");
-    require_contiguous_nonnull(cache.block_table, op, "block table");
-
-    if (cache.storage == KvCacheStorage::BFloat16) {
-        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument(std::string(op) + ": BF16 KV cache must not have scales");
-        }
-        return static_cast<std::uint32_t>(capacity);
-    }
-
-    if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
-        cache.v_scale_pages.dtype != profile.value_scale_dtype) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache scale dtype");
-    }
-    require_shape(cache.k_scale_pages, profile.scale_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache k scale pages");
-    require_shape(cache.v_scale_pages, profile.value_scale_leading_extent, kPagedKVPageSize,
-                  kv_heads,
-                  physical_pages, op, "cache v scale pages");
-    require_contiguous_nonnull(cache.k_scale_pages, op, "cache k scale pages");
-    require_contiguous_nonnull(cache.v_scale_pages, op, "cache v scale pages");
-    return static_cast<std::uint32_t>(capacity);
-}
-
-std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int32_t kv_heads,
-                                   const char* op) {
-    const D256KVCacheProfile profile = causal_cache_profile(cache.storage);
-    if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache geometry or dtype");
-    }
-
-    const std::int32_t physical_pages = cache.k_pages.ne[3];
-    const std::int32_t logical_pages  = cache.block_tables.ne[0];
-    const std::int32_t table_rows     = cache.block_tables.ne[1];
-    const std::int64_t capacity       = static_cast<std::int64_t>(logical_pages) * kPagedKVPageSize;
-    if (physical_pages <= 0 || logical_pages <= 0 || table_rows <= 0 ||
-        capacity > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache capacity");
-    }
-
-    if (cache.k_pages.dtype != profile.key_code_dtype ||
-        cache.v_pages.dtype != profile.value_code_dtype) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache code dtype");
-    }
-    require_shape(cache.k_pages, profile.key_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache k pages");
-    require_shape(cache.v_pages, profile.value_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache v pages");
-    require_contiguous_nonnull(cache.k_pages, op, "cache k pages");
-    require_contiguous_nonnull(cache.v_pages, op, "cache v pages");
-    if (cache.block_tables.dtype != DType::I32) {
-        throw std::invalid_argument(std::string(op) + ": block tables must be I32");
-    }
-    require_shape(cache.block_tables, logical_pages, table_rows, 1, 1, op, "block tables");
-    require_contiguous_nonnull(cache.block_tables, op, "block tables");
-
-    if (cache.storage == KvCacheStorage::BFloat16) {
-        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument(std::string(op) + ": BF16 KV cache must not have scales");
-        }
-        return static_cast<std::uint32_t>(capacity);
-    }
-
-    if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
-        cache.v_scale_pages.dtype != profile.value_scale_dtype) {
-        throw std::invalid_argument(std::string(op) + ": invalid KV cache scale dtype");
-    }
-    require_shape(cache.k_scale_pages, profile.scale_leading_extent, kPagedKVPageSize, kv_heads,
-                  physical_pages, op, "cache k scale pages");
-    require_shape(cache.v_scale_pages, profile.value_scale_leading_extent, kPagedKVPageSize,
-                  kv_heads,
-                  physical_pages, op, "cache v scale pages");
-    require_contiguous_nonnull(cache.k_scale_pages, op, "cache k scale pages");
-    require_contiguous_nonnull(cache.v_scale_pages, op, "cache v scale pages");
-    return static_cast<std::uint32_t>(capacity);
 }
 
 void validate_envelope(CausalAttentionExecutionEnvelope envelope, const PagedKVLayerView& cache,
                        std::int32_t tokens, const char* op) {
-    const std::uint32_t capacity = validate_cache(cache, cache.num_kv_heads, op);
+    const std::uint32_t capacity = detail::validate_full_kv_view(cache, cache.num_kv_heads, op);
     if (envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
         envelope.max_visible_keys > capacity) {
@@ -237,20 +158,22 @@ void validate_attention_tensors(const Tensor& q, const Tensor& positions, const 
     if (positions.dtype != DType::I32) {
         throw std::invalid_argument(std::string(op) + ": positions must be I32");
     }
-    if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1.0e-6f) {
-        throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(256)");
+    const float expected_scale = 1.0f / std::sqrt(static_cast<float>(geometry.head_dim));
+    if (!std::isfinite(scale) || std::abs(scale - expected_scale) > 1.0e-6f) {
+        throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(head_dim)");
     }
     const std::int32_t q_heads  = geometry.query_heads;
     const std::int32_t kv_heads = geometry.kv_heads;
     const std::int32_t tokens   = q.ne[2];
     if (tokens <= 0) { throw std::invalid_argument(std::string(op) + ": T must be positive"); }
-    require_shape(q, kHeadDim, q_heads, tokens, 1, op, "q");
+    require_shape(q, geometry.head_dim, q_heads, tokens, 1, op, "q");
     require_shape(positions, tokens, 1, 1, 1, op, "positions");
-    require_shape(out, kHeadDim, q_heads, tokens, 1, op, "out");
+    require_shape(out, geometry.head_dim, q_heads, tokens, 1, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(positions, op, "positions");
     require_contiguous_nonnull(out, op, "out");
-    if (cache.num_kv_heads != kv_heads) {
+    if (cache.num_kv_heads != kv_heads || cache.head_dim != geometry.head_dim ||
+        cache.storage == KvCacheStorage::Float16) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache head geometry");
     }
     validate_envelope(envelope, cache, tokens, op);
@@ -271,8 +194,9 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
         (masked && valid_columns.dtype != DType::I32)) {
         throw std::invalid_argument(std::string(op) + ": batch metadata must be I32");
     }
-    if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1.0e-6f) {
-        throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(256)");
+    const float expected_scale = 1.0f / std::sqrt(static_cast<float>(geometry.head_dim));
+    if (!std::isfinite(scale) || std::abs(scale - expected_scale) > 1.0e-6f) {
+        throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(head_dim)");
     }
     const std::int32_t q_heads  = geometry.query_heads;
     const std::int32_t kv_heads = geometry.kv_heads;
@@ -281,20 +205,21 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
     if (!batch_rows_admitted(width, batch) || (batch > 1 && width > kMaximumVerifyTokens)) {
         throw std::invalid_argument(std::string(op) + ": unsupported B/W domain");
     }
-    require_shape(q, kHeadDim, q_heads, width, batch, op, "q");
+    require_shape(q, geometry.head_dim, q_heads, width, batch, op, "q");
     require_shape(positions, width, batch, 1, 1, op, "positions");
     if (masked) { require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns"); }
     require_shape(kv_table_rows, batch, 1, 1, 1, op, "KV table rows");
-    require_shape(out, kHeadDim, q_heads, width, batch, op, "out");
+    require_shape(out, geometry.head_dim, q_heads, width, batch, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(positions, op, "positions");
     if (masked) { require_contiguous_nonnull(valid_columns, op, "valid columns"); }
     require_contiguous_nonnull(kv_table_rows, op, "KV table rows");
     require_contiguous_nonnull(out, op, "out");
-    if (cache.num_kv_heads != kv_heads) {
+    if (cache.num_kv_heads != kv_heads || cache.head_dim != geometry.head_dim ||
+        cache.storage == KvCacheStorage::Float16) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache head geometry");
     }
-    const std::uint32_t capacity = validate_batch_cache(cache, kv_heads, op);
+    const std::uint32_t capacity = detail::validate_full_kv_view(cache, kv_heads, op);
     if (cache.block_tables.ne[1] < batch || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
@@ -438,7 +363,7 @@ namespace detail {
 CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, std::int32_t width,
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
-    (void)causal_cache_profile(storage);
+    (void)causal_cache_profile(storage, kHeadDim);
     // A tensor-parallel share takes the routes measured for its model.
     const std::int32_t q_heads = causal_attention_model_query_heads(call_q_heads);
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
@@ -534,6 +459,12 @@ int causal_softmax_attention_route_family(AttentionHeadGeometry geometry,
                                           CausalAttentionExecutionEnvelope envelope,
                                           std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention route family");
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache_storage)) {
+            throw std::invalid_argument("causal_softmax_attention route family: D128 requires bf16 or int8-g64");
+        }
+        return detail::D128Plan::resolve(width, envelope).splits > 1 ? 0 : 2;
+    }
     switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
                                                    cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
@@ -551,6 +482,13 @@ int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
                                               CausalAttentionExecutionEnvelope envelope,
                                               std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention small-T launches");
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache_storage)) {
+            throw std::invalid_argument("causal_softmax_attention small-T launches: D128 requires bf16 or int8-g64");
+        }
+        return (detail::D128Plan::resolve(width, envelope).splits > 1 ? 1 : 0) +
+               (d128_packs_query(cache_storage, width) ? 1 : 0);
+    }
     switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
                                                    cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
@@ -580,12 +518,19 @@ void causal_softmax_attention_load_modules(AttentionHeadGeometry geometry,
         throw std::invalid_argument(
             "causal_softmax_attention module load: max_width must be positive");
     }
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache_storage)) {
+            throw std::invalid_argument("causal_softmax_attention modules: unsupported D128 cache");
+        }
+        return;
+    }
     detail::causal_attention_small_t_load_modules(geometry.query_heads, geometry.kv_heads,
                                                   cache_storage, cached_input, max_width);
 }
 
 std::int32_t causal_softmax_attention_prompt_wave_tokens(AttentionHeadGeometry geometry) {
     require_causal_geometry(geometry, "causal_softmax_attention prompt wave");
+    if (geometry.head_dim == 128) { return 1; }
     int device          = 0;
     int multiprocessors = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -601,6 +546,12 @@ std::int32_t causal_softmax_attention_prompt_aligned_chunk(AttentionHeadGeometry
                                                           bool fast_prompt_kernel,
                                                           std::int32_t requested) {
     require_causal_geometry(geometry, "causal_softmax_attention prompt chunk");
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, storage)) {
+            throw std::invalid_argument("causal_softmax_attention prompt chunk: D128 requires bf16 or int8-g64");
+        }
+        return requested;
+    }
     constexpr std::int32_t kGranule = 128;
     if (requested < 2 * kGranule || !kv_cache_is_int8_family(storage)) { return requested; }
     const std::int32_t rows =
@@ -640,9 +591,25 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                                             std::int32_t batch_size, std::int32_t min_width,
                                             std::int32_t max_width) {
     const std::int32_t q_heads = geometry.query_heads;
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache_storage) || min_width <= 0 ||
+            max_width < min_width || !batch_rows_admitted(max_width, batch_size) ||
+            (batch_size > 1 && max_width > kMaximumVerifyTokens) ||
+            envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
+            envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
+            throw std::invalid_argument("causal_softmax_attention workspace: invalid D128 profile or interval");
+        }
+        if (min_width > detail::D128Plan::NarrowTokens) { return 0; }
+        const int width = std::min(max_width, detail::D128Plan::NarrowTokens);
+        const auto plan = detail::D128Plan::resolve(width, envelope);
+        const auto wide = d128_workspace_bytes(plan, q_heads, batch_size, width, cache_storage);
+        if (min_width != 1 || width == 1) { return wide; }
+        return std::max(wide, d128_workspace_bytes(detail::D128Plan::resolve(1, envelope),
+                                                  q_heads, batch_size, 1, cache_storage));
+    }
     // Propagate d256_kv_cache_profile's own diagnostic for an unrecognized storage selection
     // rather than folding it into the generic message below.
-    (void)causal_cache_profile(cache_storage);
+    (void)causal_cache_profile(cache_storage, geometry.head_dim);
     if (cache_storage == KvCacheStorage::Bf16Packed && current_device_pre_turing()) {
         throw std::invalid_argument("--kv-dtype bf16p needs sm_75 or newer");
     }
@@ -794,12 +761,12 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const std::int32_t width    = q.ne[2];
     const std::int32_t batch    = q.ne[3];
     const std::int32_t kv_heads = geometry.kv_heads;
-    require_shape(k, kHeadDim, kv_heads, width, batch, op, "k");
-    require_shape(v, kHeadDim, kv_heads, width, batch, op, "v");
+    require_shape(k, geometry.head_dim, kv_heads, width, batch, op, "k");
+    require_shape(v, geometry.head_dim, kv_heads, width, batch, op, "v");
     require_contiguous_nonnull(k, op, "k");
     require_contiguous_nonnull(v, op, "v");
     if (gate != nullptr) {
-        require_shape(*gate, kHeadDim, static_cast<std::int32_t>(q.ne[1]), width, batch, op,
+        require_shape(*gate, geometry.head_dim, static_cast<std::int32_t>(q.ne[1]), width, batch, op,
                       "gate");
         require_contiguous_nonnull(*gate, op, "gate");
         if (gate->dtype != DType::BF16) {
@@ -828,6 +795,28 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     if (packed && cache.page_stride != 1) {
         throw std::invalid_argument(
             "causal_softmax_attention: a bf16p KV cache does not take position-split attention");
+    }
+
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache.storage)) {
+            throw std::invalid_argument("causal_softmax_attention: D128 requires bf16 or int8-g64");
+        }
+        if (cache.page_stride != 1 || partial_out != nullptr) {
+            throw std::invalid_argument("causal_softmax_attention: D128 does not support position-split partials");
+        }
+        auto scope = workspace.scope();
+        const auto plan = detail::D128Plan::resolve(width, envelope);
+        const auto bytes = plan.bytes(geometry.query_heads, batch, width);
+        const auto total = d128_workspace_bytes(plan, geometry.query_heads, batch, width, cache.storage);
+        auto* block = total ? static_cast<char*>(workspace.alloc_bytes(total).data) : nullptr;
+        detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
+                                             stream);
+        detail::causal_attention_d128_launch(
+            q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns,
+            &kv_table_rows, scale, cache, plan, bytes ? reinterpret_cast<float*>(block) : nullptr,
+            out, stream, total > bytes ? block + bytes : nullptr);
+        if (gate != nullptr) { sigmoid_mul(*gate, out, stream); }
+        return;
     }
 
     auto scope = workspace.scope();
@@ -933,8 +922,8 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
     if (!batch_rows_admitted(width, batch) || (batch > 1 && width > kMaximumVerifyTokens)) {
         throw std::invalid_argument("causal_softmax_attention_append: unsupported B/W domain");
     }
-    require_shape(k, kHeadDim, kv_heads, width, batch, op, "k");
-    require_shape(v, kHeadDim, kv_heads, width, batch, op, "v");
+    require_shape(k, geometry.head_dim, kv_heads, width, batch, op, "k");
+    require_shape(v, geometry.head_dim, kv_heads, width, batch, op, "v");
     require_shape(positions, width, batch, 1, 1, op, "positions");
     if (masked) { require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns"); }
     require_shape(kv_table_rows, batch, 1, 1, 1, op, "KV table rows");
@@ -943,10 +932,10 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
     require_contiguous_nonnull(positions, op, "positions");
     if (masked) { require_contiguous_nonnull(valid_columns, op, "valid columns"); }
     require_contiguous_nonnull(kv_table_rows, op, "KV table rows");
-    if (cache.num_kv_heads != kv_heads) {
-        throw std::invalid_argument("causal_softmax_attention_append: invalid KV cache heads");
+    if (cache.num_kv_heads != kv_heads || cache.head_dim != geometry.head_dim) {
+        throw std::invalid_argument("causal_softmax_attention_append: invalid KV cache geometry");
     }
-    const std::uint32_t capacity = validate_batch_cache(cache, kv_heads, op);
+    const std::uint32_t capacity = detail::validate_full_kv_view(cache, kv_heads, op);
     if (cache.block_tables.ne[1] < batch || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
@@ -961,8 +950,14 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
         throw std::invalid_argument("causal_softmax_attention_append: invalid position split");
     }
     // Every prompt route of causal_softmax_attention appends with this launch before it attends.
-    if (detail::causal_attention_resolve_route(geometry.query_heads, width, batch, cache.storage,
-                                               envelope) != detail::CausalAttentionRoute::Prompt) {
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache.storage) || cache.page_stride != 1 ||
+            detail::D128Plan::resolve(width, envelope).splits > 1) {
+            throw std::invalid_argument("causal_softmax_attention_append: unsupported D128 cache route");
+        }
+    } else if (detail::causal_attention_resolve_route(geometry.query_heads, width, batch,
+                                                      cache.storage, envelope) !=
+               detail::CausalAttentionRoute::Prompt) {
         throw std::invalid_argument(
             "causal_softmax_attention_append: the call does not take the prompt route");
     }
@@ -980,6 +975,22 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     if (cache.page_stride != 1) {
         throw std::invalid_argument(
             "causal_softmax_attention_cached: a position-split cache takes the batched form");
+    }
+
+    if (geometry.head_dim == 128) {
+        if (!causal_d128_applies(geometry, cache.storage)) {
+            throw std::invalid_argument("causal_softmax_attention_cached: D128 requires bf16 or int8-g64");
+        }
+        const PagedKVBatchLayerView batch_cache = single_row_paged_kv_batch_view(cache);
+        auto scope = workspace.scope();
+        const auto plan = detail::D128Plan::resolve(q.ne[2], envelope);
+        const auto bytes = plan.bytes(geometry.query_heads, 1, q.ne[2]);
+        const auto total = d128_workspace_bytes(plan, geometry.query_heads, 1, q.ne[2], cache.storage);
+        auto* block = total ? static_cast<char*>(workspace.alloc_bytes(total).data) : nullptr;
+        detail::causal_attention_d128_launch(q, positions, nullptr, nullptr, scale, batch_cache,
+                                             plan, bytes ? reinterpret_cast<float*>(block) : nullptr,
+                                             out, stream, total > bytes ? block + bytes : nullptr);
+        return;
     }
 
     auto scope = workspace.scope();

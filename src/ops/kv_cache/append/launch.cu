@@ -21,6 +21,21 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     const auto sequences = static_cast<unsigned>(k.ne[3]);
     Tensor& cache_k   = cache.k_pages;
     Tensor& cache_v   = cache.v_pages;
+    if (cache.storage == KvCacheStorage::Int8Group64 && cache.head_dim == 128) {
+        const auto fill_units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
+        const int fill_grid = static_cast<int>(div_up(fill_units, std::int64_t(kBlock / 32)));
+        kv_cache_append_int8_d128_kernel<Geometry, Metadata>
+            <<<dim3(fill_grid, sequences), kBlock, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(k.data),
+                static_cast<const __nv_bfloat16*>(v.data),
+                static_cast<const std::int32_t*>(positions.data), metadata,
+                static_cast<std::int8_t*>(cache_k.data),
+                static_cast<std::int8_t*>(cache_v.data),
+                static_cast<__half*>(cache.k_scale_pages.data),
+                static_cast<__half*>(cache.v_scale_pages.data), tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
@@ -113,6 +128,20 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     const std::int64_t elements = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
                                   (kKVCacheAppendFullHeadDim / VecElems);
     const int fill_grid = static_cast<int>(div_up(elements, static_cast<std::int64_t>(Block)));
+    if (cache.head_dim == kD128KVCacheHeadDim) {
+        const std::int64_t vectors = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
+                                     (kD128KVCacheHeadDim / VecElems);
+        const int grid = static_cast<int>(div_up(vectors, static_cast<std::int64_t>(Block)));
+        kv_cache_append_full_16bit_kernel<Geometry, Metadata, __nv_bfloat16, __nv_bfloat16,
+                                         kD128KVCacheHeadDim>
+            <<<dim3(grid, sequences), Block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+                static_cast<const std::int32_t*>(positions.data), metadata,
+                static_cast<__nv_bfloat16*>(cache_k.data), static_cast<__nv_bfloat16*>(cache_v.data),
+                tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (cache.storage == KvCacheStorage::Float16) {
         using Stored = KvKeyCodeT<KvCacheStorage::Float16>;
         kv_cache_append_full_16bit_kernel<Geometry, Metadata, float, Stored>

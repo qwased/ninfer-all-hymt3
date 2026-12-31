@@ -3,8 +3,10 @@
 #include "core/device.h"
 #include "core/decode_graph.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -47,6 +49,99 @@ std::vector<double> rmsnorm_oracle(const std::vector<float>& input,
         }
     }
     return output;
+}
+
+struct OracleError {
+    double relative_l2;
+    int max_ulp;
+};
+
+int ordered_bf16(std::uint16_t bits) {
+    const int magnitude = static_cast<int>(bits & 0x7fffU);
+    return (bits & 0x8000U) != 0 ? -magnitude : magnitude;
+}
+
+// Error of a BF16-stored result against the FP64 oracle: relative L2 of the represented values and
+// the worst distance in BF16 ULPs from the oracle rounded to BF16.
+OracleError against_oracle(const std::vector<double>& actual, const std::vector<double>& expected) {
+    double difference = 0.0, reference = 0.0;
+    int max_ulp = 0;
+    for (std::size_t index = 0; index < actual.size(); ++index) {
+        difference += (actual[index] - expected[index]) * (actual[index] - expected[index]);
+        reference += expected[index] * expected[index];
+        const int ulp = std::abs(ordered_bf16(f32_to_bf16(static_cast<float>(actual[index]))) -
+                                 ordered_bf16(f32_to_bf16(static_cast<float>(expected[index]))));
+        max_ulp = std::max(max_ulp, ulp);
+    }
+    return {std::sqrt(difference / reference), max_ulp};
+}
+
+// The D=2048 plain route reads an FP32 gain through the fast kernel, while the same call with an
+// 8-byte-unaligned gain pointer keeps the generic kernel. Both are qualified against the FP64
+// oracle on identical represented inputs.
+int run_fp32_gain_route_case(const Shape& shape, std::uint32_t seed, float input_scale) {
+    const std::size_t count = shape.elements();
+    std::vector<float> input(count), weight(shape.d);
+    fill_uniform(input, seed, -input_scale, input_scale);
+    fill_uniform(weight, seed + 1U, -1.5F, 1.5F);
+    round_to_bf16(input);
+    weight[0] = 0.0F;
+
+    DeviceInput device_input = make_input(input, false);
+    // Two copies of the same gain: the fast route's base is 8-byte aligned, the generic route's
+    // base is 4 bytes into its allocation and so stays off the fast route.
+    GuardedDeviceBuffer fast_gain(shape.d * sizeof(float));
+    GuardedDeviceBuffer generic_gain(shape.d * sizeof(float) + sizeof(float));
+    fast_gain.copy_from_host(weight.data(), weight.size() * sizeof(float));
+    generic_gain.copy_from_host(weight.data(), weight.size() * sizeof(float), sizeof(float));
+    GuardedDeviceBuffer fast_output(count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer generic_output(count * sizeof(std::uint16_t));
+    Tensor x = tensor_for(device_input.data, shape);
+    Tensor w_fast(fast_gain.data(), DType::FP32, {shape.d});
+    Tensor w_generic(static_cast<std::uint8_t*>(generic_gain.data()) + sizeof(float), DType::FP32,
+                     {shape.d});
+    Tensor y_fast    = tensor_for(fast_output.data(), shape);
+    Tensor y_generic = tensor_for(generic_output.data(), shape);
+    DeviceContext device;
+    ops::rmsnorm(x, w_fast, kEps, false, y_fast, device.stream);
+    ops::rmsnorm(x, w_generic, kEps, false, y_generic, device.stream);
+    cuda_synchronize(device.stream);
+
+    const auto expected = rmsnorm_oracle(input, weight, shape, false);
+    const auto fast     = from_device_bf16(fast_output.data(), count);
+    const auto generic  = from_device_bf16(generic_output.data(), count);
+    const auto fast_error    = against_oracle(fast, expected);
+    const auto generic_error = against_oracle(generic, expected);
+    int fast_generic_max_ulp = 0;
+    for (std::size_t index = 0; index < fast.size(); ++index) {
+        const int ulp = std::abs(ordered_bf16(f32_to_bf16(static_cast<float>(fast[index]))) -
+                                 ordered_bf16(f32_to_bf16(static_cast<float>(generic[index]))));
+        fast_generic_max_ulp = std::max(fast_generic_max_ulp, ulp);
+    }
+    std::printf("rmsnorm FP32 gain D=%d rows=%d: generic rel_l2=%.3e max_ulp=%d, "
+                "fast rel_l2=%.3e max_ulp=%d, fast_vs_generic_max_ulp=%d\n",
+                shape.d, shape.rows * shape.tokens, generic_error.relative_l2,
+                generic_error.max_ulp, fast_error.relative_l2, fast_error.max_ulp,
+                fast_generic_max_ulp);
+
+    int failures = 0;
+    // The fast route must not lose accuracy: allow only last-digit scatter in the aggregate and
+    // one storage step in the worst element against the correctly rounded oracle.
+    if (!(fast_error.relative_l2 <= generic_error.relative_l2 * 1.02)) {
+        std::cerr << "rmsnorm FP32 gain fast route lost relative accuracy\n";
+        ++failures;
+    }
+    if (fast_error.max_ulp > std::max(generic_error.max_ulp, 1)) {
+        std::cerr << "rmsnorm FP32 gain fast route lost ULP accuracy\n";
+        ++failures;
+    }
+    if (fast_generic_max_ulp > 1) {
+        std::cerr << "rmsnorm FP32 gain fast route differs from generic by more than one BF16 ULP\n";
+        ++failures;
+    }
+    failures += fast_output.verify_guards("rmsnorm FP32 gain fast output");
+    failures += generic_output.verify_guards("rmsnorm FP32 gain generic output");
+    return failures;
 }
 
 int run_fp32_case(const Shape& shape, bool unit_offset, bool fp32_weight) {
@@ -202,6 +297,15 @@ int main() {
         failures += run_case("rmsnorm FP32 gamma QK", {256, 4, 17}, offset, 1311U, 4.0F, true, true,
                              0, true);
     }
+    // HYV3 binds every norm gain in FP32 at D=2048 and decodes 1..12 rows; the prefill chunks go
+    // up to 2048 rows. These exercise the public Op's FP32-gain fast route and compare it with the
+    // generic kernel on the same represented inputs against the FP64 oracle.
+    for (int rows : {1, 2, 3, 4, 7, 8, 9, 12, 16, 64, 128, 512, 1024, 2048}) {
+        failures += run_fp32_gain_route_case({2048, 1, rows}, 2100U + rows, 4.0F);
+        failures += run_case("rmsnorm FP32 gain D2048", {2048, 1, rows}, false, 2300U + rows,
+                             4.0F, false, false, 0, true);
+    }
+    failures += run_fp32_gain_route_case({2048, 1, 12}, 2401U, 1.0e-5F);
     for (int t = 1; t <= 128; ++t) {
         const bool graph = t == 1 || t == 2 || t == 7 || t == 8 || t == 15 || t == 16 || t == 31 ||
                            t == 32 || t == 63 || t == 64 || t == 65 || t == 96 || t == 127 ||

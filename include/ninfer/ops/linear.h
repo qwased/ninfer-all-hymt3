@@ -147,10 +147,11 @@ struct LinearInto {
  * each other, `x` or any weight plane. `workspace` is sized for the largest problem's
  * linear_workspace_capacity_bytes(), plus, for a problem that writes part of its `out`'s rows, those
  * rows over every column (aligned to 256 bytes): a problem that takes a call of its own writes them
- * there first.
+ * there first. When `vector_input` is given, a GGUF group whose problems all name that vector
+ * activation form (gguf_vector_input) reads it instead of quantizing x; other groups ignore it.
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const void* vector_input = nullptr);
 
 // Whether one call of up to `columns` columns of `w`, into a BF16 or an FP32 `out`, reads the
 // weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device

@@ -26,6 +26,7 @@ spelling and defaults.
 | [Dense Qwen4](qwen4-dense.md) | `Qwen4ForCausalLM`, the Flash-Next blocks with a SwiGLU MLP: the geometry it accepts, converting a safetensors checkpoint, one GPU, pipeline stages and tensor parallelism, and the checks on a synthetic checkpoint (no release is public) |
 | [Gemma 4 26B-A4B and 31B](gemma4.md) | converting Google's QAT GGUF releases with their MTP assistants and vision tower, what runs, speculative decoding, images and video, the defaults, measurements against llama.cpp and the numerical checks |
 | [Flint](flint.md) | converting a GGUF of Recursive's Flint, what runs, reasoning and GLM-4.7 tool calls, expert residency, measurements against llama.cpp and the numerical checks |
+| [HY-MT3-30B-A3B](hy-mt3/product/hyv3.md) | HYV3 from its mixed IQ2 and APEX GGUFs: geometry, per-tensor formats, conversion, D128 INT8-G64 paged KV, Windows measurements, expert residency and current limitations |
 | [DeepSeek-V4.1-Flash](deepseek-v41.md) | converting the GSQ-RCO IQ1_M and Coder GGUFs and their Engram table, what runs, reasoning and DSML tool calls, host and disk experts, the Engram table's residency, measurements and the numerical checks |
 | [Tencent Hy4-Flash](hy4-flash.md) | converting community GGUFs (kaitchup Q2_K_M, Xylolabs Q4M-E4) and their Engram shard, 4-stream iHC, hybrid gated MLA with cached k-pool indexer, latent MoE, host/disk experts and Hy4 tool-call markup |
 | [Inkling 2 Mini](inkling2.md) | converting a GGUF of Thinking Machines' looped Inkling 2 Mini with its vision tower and DSpark drafter, what runs, the looped state's kernels, tool-call blocks, expert residency, measurements against llama.cpp and the numerical checks |
@@ -56,6 +57,7 @@ W4A16 routes or, with `--nvfp4-w4a8-int`, the int8 tensor cores.
 
 ## Repository-local guides
 
+- [HY-MT3 / HYV3 work archive](hy-mt3/README.md) — current HYV3 product and real-workload entry points; completed plans, reports and raw experiment data are historical records
 - [Benchmarks](../bench/README.md)
 - [Tests](../tests/README.md)
 - [Tools](../tools/README.md)

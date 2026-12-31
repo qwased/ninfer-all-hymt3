@@ -3705,7 +3705,10 @@ lane's share (`1/--max-concurrency`) of each KV pool, and clamps it to the remai
 (`--max-context` minus the prompt). With the prefix cache on, a Qwen3.5-core lane also keeps pages
 of its share free for the cache's snapshot copies: one per snapshot a request may capture (the
 hybrid cache's `--cache-taps-per-request`, 8 with a Host tier; the catalog's 7 prompt candidates)
-plus one. A snapshot whose frontier falls inside a 64-token page copies that page, and a repeat of
+plus one. HYV3 instead subtracts its fixed `--prefix-cache-mib` page reservation from the total
+pool before dividing the active pages among lanes; automatic KV sizing includes that reservation
+in addition to the active capacity, and an explicit `--kv-capacity` includes it in the total. A
+snapshot whose frontier falls inside a 64-token page copies that page, and a repeat of
 the prompt that resumes there keeps the copy pinned while it takes its own. Neither page is part of
 a request's entitlement, so an entitlement that fills the pool leaves a repeated prompt no such
 snapshot to resume from. With one lane, or a pool of at least `--max-concurrency` times

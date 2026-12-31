@@ -3,8 +3,10 @@
 // independently decoded blocks. The routed experts' one-column form (moe_vector_product at chunk 1,
 // a decode step's): FP32 rows, gated BF16 rows and the weighted 2^-32 fixed-point sums. The dense
 // form (vector_product, vector_swiglu) at one, three and eight columns and in its wide form at 9, 20
-// and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at 9, 32 and 64
-// columns, which takes the wide form. Every value must equal the CPU's to the bit, for every format with a CPU product. K
+// and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at 9, 10, 11, 12,
+// 32 and 64 columns, which takes the wide form, and the compact decode's K/V pair, two Q8_0 products
+// of one activation at 512 rows, K 2,048 and twelve columns in both the FP32 planes and the BF16
+// planes the model writes. Every value must equal the CPU's to the bit, for every format with a CPU product. K
 // covers whole lane passes (K/32 a multiple of 32) and K whose last pass leaves lanes idle, whose
 // last slices the kernels spread over the lanes in one to three rounds (K 640, 704, 1152, 1280,
 // 1792, 2304, 2560, 2816); the row counts end in part of a warp's rows.
@@ -21,6 +23,7 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -340,6 +343,117 @@ void alone_case(const char* name, QType format, int rows, int k, int columns, st
     require(wrong == 0, "a projection within GgufColumnsAlone differs from the CPU's rows");
 }
 
+// The dense K/V pair of a compact decode: HYV3 puts both Q8_0 products of one normalization -- 512
+// rows over 2,048 values at twelve columns -- in one gguf_project within GgufColumnsAlone (the same
+// block type and whole 128-row tiles, so linear_together groups them and one activation serves
+// both), each into a plane of its own. The Program writes these planes as BF16 [512, t], so the pair
+// runs in both forms: FP32 planes as a reference, and BF16 planes (no f32, the out tensor BF16),
+// whose values must equal the CPU's row rounded once to BF16. Every value must equal the CPU's row
+// of its column, as a call of that column alone gives it.
+void alone_pair_case(std::mt19937& rng) {
+    constexpr int rows = 512, k = 2048, columns = 12, products = 2;
+    const QType format    = QType::GGUF_Q8_0;
+    const auto block      = gguf_block_shape(format);
+    const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
+    std::vector<std::uint8_t> host[products];
+    DeviceBuffer device[products];
+    Weight weights[products];
+    for (int i = 0; i < products; ++i) {
+        host[i]   = random_blocks(format, rows, k, rng);
+        device[i] = DeviceBuffer(host[i].size() + 256);
+        check(cudaMemset(device[i].p, 0, host[i].size() + 256), "zero the weight");
+        device[i].copy_from_host(host[i].data(), host[i].size());
+        Weight& w = weights[i];
+        w.qtype   = format;
+        w.layout  = QuantLayout::GgufBlocks;
+        w.qdata   = device[i].p;
+        w.payload = device[i].p;
+        w.n = w.shape[0] = w.padded_shape[0] = rows;
+        w.k = w.shape[1] = w.padded_shape[1] = k;
+        w.ndim       = 2;
+        w.group_size = static_cast<std::uint32_t>(block.elements);
+        w.group      = block.elements;
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(k) * columns);
+    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+    const std::size_t plane = std::size_t(rows) * columns;
+    DeviceBuffer d_x(x.size() * 2), d_xq(gguf::vector_activation_bytes(k, columns)), out[products];
+    d_x.copy_from_host(x.data(), x.size() * 2);
+    Tensor outs[products];
+    ops::detail::GgufProduct group[products];
+    for (int i = 0; i < products; ++i) {
+        out[i]  = DeviceBuffer(plane * 4);
+        outs[i] = Tensor(out[i].p, DType::FP32, {rows, columns});
+        group[i] = {.weight   = &weights[i],
+                    .out      = &outs[i],
+                    .f32      = static_cast<float*>(out[i].p),
+                    .f32_rows = rows};
+    }
+    const ops::detail::GgufShape shape{format, rows, k};
+    const ops::detail::GgufShape shapes[products] = {shape, shape};
+    WorkspaceArena workspace(
+        ops::detail::gguf_project_workspace_bytes(std::span(shapes, products), 1, columns) +
+        (1U << 20));
+    const Tensor input(d_x.p, DType::BF16, {k, columns});
+    {
+        const ops::detail::GgufColumnsAlone alone(true);
+        ops::detail::gguf_project(input, std::span(group, products), workspace, nullptr);
+    }
+    check(cudaDeviceSynchronize(), "the K/V pair within GgufColumnsAlone");
+    // The Program's own form: the same pair again with BF16 outputs and no FP32 plane, so the wide
+    // form's store (it rounds each FP32 row once) is under the oracle too. Nothing else in the repo
+    // covers that store in the wide form.
+    DeviceBuffer narrow[products];
+    Tensor narrow_outs[products];
+    ops::detail::GgufProduct narrow_group[products];
+    for (int i = 0; i < products; ++i) {
+        narrow[i] = DeviceBuffer(plane * 2);
+        check(cudaMemset(narrow[i].p, 0, plane * 2), "zero the BF16 plane");
+        narrow_outs[i] = Tensor(narrow[i].p, DType::BF16, {rows, columns});
+        narrow_group[i] = {.weight = &weights[i], .out = &narrow_outs[i]};
+    }
+    {
+        const ops::detail::GgufColumnsAlone alone(true);
+        ops::detail::gguf_project(input, std::span(narrow_group, products), workspace, nullptr);
+    }
+    check(cudaDeviceSynchronize(), "the K/V pair's BF16 planes");
+    // The activation the kernel quantized is the same for both products, both stores and every
+    // width.
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), k, columns, nullptr,
+                                     d_xq.p, nullptr);
+    std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, columns));
+    d_xq.copy_to_host(q.data(), q.size());
+    ops::GgufCpuActivation in(columns, k);
+    std::vector<int> order(static_cast<std::size_t>(columns));
+    for (int c = 0; c < columns; ++c) { order[std::size_t(c)] = c; }
+    in.load_q8_1(format, reinterpret_cast<const std::int8_t*>(q.data()),
+                 reinterpret_cast<const std::uint16_t*>(
+                     q.data() + gguf::vector_activation_scales_offset(k, columns)),
+                 order);
+    std::size_t wrong = 0, wrong_bf16 = 0;
+    for (int i = 0; i < products; ++i) {
+        std::vector<float> want(plane), got_f32(plane);
+        std::vector<__nv_bfloat16> got_bf16(plane);
+        std::vector<std::uint16_t> got_words(plane);
+        out[i].copy_to_host(got_f32.data(), plane * 4);
+        narrow[i].copy_to_host(got_bf16.data(), plane * 2);
+        std::memcpy(got_words.data(), got_bf16.data(), plane * 2);
+        ops::gguf_cpu_rows({format, host[i].data(), row_bytes, rows, k}, in, 0, rows, want.data(),
+                           std::size_t(rows), ops::GgufCpuBackend::Scalar);
+        for (std::size_t at = 0; at < plane; ++at) {
+            wrong += bits(got_f32[at]) != bits(want[at]) ? 1 : 0;
+            // The test's own round-to-nearest-even, not the device intrinsic the kernel stores
+            // with, so the BF16 store's rounding is checked independently.
+            wrong_bf16 += got_words[at] != test::f32_to_bf16(want[at]) ? 1 : 0;
+        }
+    }
+    std::cout << "  alone pair Q8_0 rows " << rows << " k " << k << " columns " << columns << ": "
+              << wrong << " FP32 values, " << wrong_bf16 << " BF16 values differ\n";
+    require(wrong == 0, "the compact decode's K/V pair differs from the CPU's rows");
+    require(wrong_bf16 == 0, "the compact decode's K/V pair in BF16 differs from the CPU's rows");
+}
+
 // A GeGLU's middles from a gate and an up matrix stored apart, each in its own format:
 // gguf_vector_project of gate into an FP32 plane, then of up with the GateProduct epilogue (the
 // Gemma 4 MLP of a mixed-format GGUF), against the CPU's rows of each format and its GeGLU. In one
@@ -472,8 +586,12 @@ int main() {
                 }
             }
             const int k = 2048 % gguf_block_shape(format).elements == 0 ? 2048 : 2304;
-            for (const int columns : {9, 32, 64}) { alone_case(name, format, 70, k, columns, rng); }
+            for (const int columns : {9, 10, 11, 12, 32, 64}) {
+                alone_case(name, format, 70, k, columns, rng);
+            }
         }
+        // HYV3's compact decode puts its two Q8_0 K/V products in one GgufColumnsAlone scope.
+        alone_pair_case(rng);
         // Gemma 4's hidden sizes (26B 2816, 31B 5376) and what a Q4_K_M or Q4_0 release mixes.
         const struct {
             const char* gate_name;

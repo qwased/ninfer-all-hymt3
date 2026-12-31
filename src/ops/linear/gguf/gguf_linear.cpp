@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -248,6 +249,7 @@ bool transposed(const Weight& w, std::int32_t t) {
 }
 
 thread_local bool columns_alone = false;
+thread_local std::array<std::uint64_t, gguf::kWideVectorColumns + 1> wide_vector_calls{};
 
 // Whether a call of `t` columns of these types takes the vector kernel's wide form.
 bool wide_vector(std::int32_t t, std::int32_t vector, auto&& types) {
@@ -263,6 +265,14 @@ bool wide_vector(std::int32_t t, std::int32_t vector, auto&& types) {
 GgufColumnsAlone::GgufColumnsAlone(bool on) : previous_(columns_alone) { columns_alone = on; }
 GgufColumnsAlone::~GgufColumnsAlone() { columns_alone = previous_; }
 bool gguf_columns_alone() { return columns_alone; }
+
+std::uint64_t gguf_wide_vector_calls(std::int32_t columns) noexcept {
+    return columns >= 0 && columns <= gguf::kWideVectorColumns
+               ? wide_vector_calls[static_cast<std::size_t>(columns)]
+               : 0;
+}
+
+void reset_gguf_wide_vector_calls() noexcept { wide_vector_calls.fill(0); }
 
 gguf::GgmlType gguf_type(QType format) {
     switch (format) {
@@ -469,6 +479,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     std::vector<QType> types;
     for (const auto& p : products) { types.push_back(p.weight->qtype); }
     const bool wide = wide_vector(t, vector_columns(products), types);
+    if (wide) { ++wide_vector_calls[static_cast<std::size_t>(t)]; }
 
     if (!wide && current_device_volta() && detail::sm70::takes(t)) {
         sm70_project(x, products, workspace, stream);

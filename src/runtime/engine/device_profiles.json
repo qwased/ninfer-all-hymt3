@@ -1626,8 +1626,14 @@
         "moe_dense_rows/bf16": [[16384, ""]],
         "moe_dense_rows/mxfp8": [[16384, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07",
+    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; HYV3 router tile-4 at 32-2048 columns at 300 W, 2026-12-15; P1 BF16 row reuse, 2026-12-26; router tile4 all widths, 2026-12-26; HYV3 Q3_K single-pair gate/up, 2026-12-28; N1 BF16 row reuse non-12 and dense0, 2026-12-30",
      "routes": {
+        "gguf_moe_gate_up/q3_k/768x2048": [[1, "single_pair"]],
+        "bf16_fp32_rows/12/2048x768": [[2, ""], [12, "rows"]],
+        "bf16_fp32_rows/12/768x2048": [[1, "rows"], [2, ""], [12, "rows"]],
+        "bf16_fp32_rows/12/6912x2048": [[12, "rows"]],
+        "bf16_bf16_rows/12/2048x6912": [[12, "rows"]],
+        "hyv3_router/bf16/2048x128": [[2048, "tile4"]],
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "8x2x32p"], [1048576, ""]],
         "attn_i8_small/h24/int8/w3": [[8192, "8x2x32p"], [65536, "8x2x32q"], [1048576, ""]],

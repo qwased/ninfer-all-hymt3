@@ -1,0 +1,20 @@
+2026-12-16 08:41:04.288  INFO  build 2026-12-14.1+2026-12-14.1-16-gc11ae0d45-dirty (nvcc 13.3.33, 120a)
+2026-12-16 08:41:04.338  INFO  starting engine
+2026-12-16 08:41:04.528  WARN  engine | <user-home>\AppData\Local\ninfer\device-profiles.json: the entry for nvidia-geforce-rtx-5070-ti-sm120 was calibrated against route catalog ac2d7b3e311831b0 (build v0.6.0-rtx3090-1581-ga9155e0b-dirty), this build's is 47b154e7c3bce16f; it is ignored. Recalibrate (ninfer-calibrate, or --device-profile calibrate)
+2026-12-16 08:41:04.564  INFO  engine | device profile nvidia-geforce-rtx-5070-ti-sm120: 170 routed keys (built in: RTX 5070 Ti at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; HYV3 router tile-4 at 32-2048 columns at 300 W, 2026-12-15)
+2026-12-16 08:41:04.990  INFO  loading weights | 12.2 GiB
+2026-12-16 08:41:10.237  INFO  weights ready | 12.2 GiB | 5.2s | 2.32 GiB/s
+2026-12-16 08:41:11.336  INFO  CUDA graphs ready | 1.1s
+2026-12-16 08:41:11.336  INFO  engine | HYV3: 12 lanes, context 20480, prefill 2048, device experts, CUDA Graphs, no prefix retention, INT8-G64 pool 31232 tokens (488 pages), weights 12472.8 MiB, KV 1509.8 MiB, tables 0.01 MiB, workspace including sampler and banks 347.0 MiB, free 587.0 MiB
+2026-12-16 08:41:11.336  INFO  engine | HYV3: 24 compact decode graphs, allowance 192.0 MiB, free memory change 116.0 MiB
+2026-12-16 08:41:11.356  INFO  engine ready | HY-MT3-30B-A3B | total 7.0s | weights 12.2 GiB | CUDA sync auto | driver WDDM, hardware-accelerated GPU scheduling unset
+2026-12-16 08:41:11.356  INFO  capacity | KV 31,232 tokens, int8, explicit | pages 488/3,840 | runtime 2.00 GiB | free 587.0 MiB
+2026-12-16 08:41:11.356  INFO  context cache | root only
+2026-12-16 08:41:11.407  INFO  listening on http://127.0.0.1:33001 | model hy-mt3-30b-a3b | auth disabled
+2026-12-16 08:41:11.407  INFO  api base http://127.0.0.1:33001/v1
+2026-12-16 08:41:21.322  INFO  req#1 started | openai-chat stream | 2 messages | max output 64 | thinking off
+2026-12-16 08:41:21.414  INFO  throughput | 5.0s | running 1 (prefill 1) | host 0.0% (0 us)
+2026-12-16 08:41:22.702  INFO  req#1 done | openai-chat | output limit | prompt 753 | output 64 | cache 0 (0.0%) | TTFT 922 ms | total 1.4s | prefill 818.1 tok/s | decode 137.2 tok/s
+2026-12-16 08:41:26.414  INFO  throughput | 5.0s | prefill 150.6 tok/s (753 tok) | decode 12.6 tok/s (63 tok) | running 0 | batch 1.00 | host 0.0% (0 us)
+2026-12-16 08:41:38.985  INFO  stopping | running and queued requests are cancelled
+2026-12-16 08:41:38.988  INFO  server stopped

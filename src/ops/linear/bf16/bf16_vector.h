@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <span>
 
 namespace ninfer::ops::detail {
@@ -30,5 +31,12 @@ struct Bf16VectorProduct {
 // receives the bits of the same product in a standalone launch.
 void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorProduct> products,
                                   cudaStream_t stream);
+
+// Test-visible witness of the row-reuse kernels, counted independently on each thread. A count
+// advances only after CUDA accepts that kernel's launch; fallback launches never count. Capturing
+// a graph counts its captured launch, while replaying it adds nothing on the host.
+enum class Bf16Fp32RowsKernel { Down, Pair, Bf16Down };
+[[nodiscard]] std::uint64_t bf16_fp32_rows_launch_count(Bf16Fp32RowsKernel kernel) noexcept;
+void reset_bf16_fp32_rows_launch_counts() noexcept;
 
 } // namespace ninfer::ops::detail

@@ -70,10 +70,11 @@ std::vector<std::uint8_t> host_q8(const std::vector<std::uint16_t>& values, int 
 
 // rows of d values (k values a column, columns = rows * d / k), gated by z when `gated`.
 int run_form(int d, int rows, int k, bool unit_offset, bool gated, std::uint32_t seed,
-             bool replay, bool transposed) {
+             bool replay, bool transposed, bool fp32_gain = false) {
     const std::string label = "rmsnorm_quantize d=" + std::to_string(d) + " rows=" +
                               std::to_string(rows) + " k=" + std::to_string(k) +
                               (gated ? " gated" : unit_offset ? " offset" : " plain") +
+                              (fp32_gain ? " fp32-gain" : "") +
                               (transposed ? " transposed" : "");
     const std::size_t count = std::size_t(d) * rows;
     const int columns       = static_cast<int>(count / k);
@@ -87,20 +88,21 @@ int run_form(int d, int rows, int k, bool unit_offset, bool gated, std::uint32_t
     if (gated) { std::fill(z.begin() + 64, z.begin() + 96, 0.0F); }
     round_to_bf16(x);
     round_to_bf16(z);
-    round_to_bf16(weight);
+    if (!fp32_gain) { round_to_bf16(weight); }
     std::vector<std::uint16_t> x_bits(count), z_bits(count), w_bits(d);
     for (std::size_t i = 0; i < count; ++i) {
         x_bits[i] = f32_to_bf16(x[i]);
         z_bits[i] = f32_to_bf16(z[i]);
     }
     for (int i = 0; i < d; ++i) { w_bits[i] = f32_to_bf16(weight[i]); }
-    DeviceBuffer dx = to_device(x_bits), dz = to_device(z_bits), dw = to_device(w_bits);
+    DeviceBuffer dx = to_device(x_bits), dz = to_device(z_bits);
+    DeviceBuffer dw = fp32_gain ? to_device(weight) : to_device(w_bits);
     DeviceBuffer reference(count * 2), reference_q8(ops::gguf::vector_activation_bytes(k, columns));
     GuardedDeviceBuffer out(count * 2), q8(ops::gguf::vector_activation_bytes(k, columns));
     out.fill(0xff);
     q8.fill(0xff);
     const Tensor tx(dx.p, DType::BF16, {d, rows}), tz(dz.p, DType::BF16, {d, rows});
-    const Tensor tw(dw.p, DType::BF16, {d});
+    const Tensor tw(dw.p, fp32_gain ? DType::FP32 : DType::BF16, {d});
     Tensor tref(reference.p, DType::BF16, {d, rows}), tout(out.data(), DType::BF16, {d, rows});
 
     int failures = 0;
@@ -147,9 +149,11 @@ int run_form(int d, int rows, int k, bool unit_offset, bool gated, std::uint32_t
 }
 
 int run_case(int d, int rows, int k, bool unit_offset, bool gated, std::uint32_t seed,
-             bool replay = false) {
-    int failures = run_form(d, rows, k, unit_offset, gated, seed, replay, false);
-    if (k % 128 == 0) { failures += run_form(d, rows, k, unit_offset, gated, seed, replay, true); }
+             bool replay = false, bool fp32_gain = false) {
+    int failures = run_form(d, rows, k, unit_offset, gated, seed, replay, false, fp32_gain);
+    if (k % 128 == 0) {
+        failures += run_form(d, rows, k, unit_offset, gated, seed, replay, true, fp32_gain);
+    }
     return failures;
 }
 
@@ -179,6 +183,27 @@ int main() {
     failures += run_case(256, 24, 1536, true, false, 7501U);
     failures += run_case(64, 32, 2048, false, false, 7502U);
     failures += run_case(192, 4, 768, false, false, 7503U);
+    // HYV3's D = 2048 plain route with its FP32 gain, decode widths 1..12.
+    for (int tokens = 1; tokens <= 12; ++tokens) {
+        failures += run_case(2048, tokens, 2048, false, false, 7600U + tokens,
+                             tokens == 8, true);
+    }
+    {
+        DeviceBuffer w2048 = to_device(std::vector<float>(2048, 1.0F));
+        DeviceBuffer w1024 = to_device(std::vector<float>(1024, 1.0F));
+        const Tensor tw2048(w2048.p, DType::FP32, {2048});
+        const Tensor tw1024(w1024.p, DType::FP32, {1024});
+        if (!ops::rmsnorm_quantize_supported(tw2048, false, false)) {
+            std::cerr << "rmsnorm_quantize: FP32 D=2048 plain route not admitted\n";
+            ++failures;
+        }
+        if (ops::rmsnorm_quantize_supported(tw2048, true, false) ||
+            ops::rmsnorm_quantize_supported(tw2048, false, true) ||
+            ops::rmsnorm_quantize_supported(tw1024, false, false)) {
+            std::cerr << "rmsnorm_quantize: FP32 gain route admitted outside D=2048 plain\n";
+            ++failures;
+        }
+    }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_quantize\n";
     return failures == 0 ? 0 : 1;
 }

@@ -222,13 +222,14 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
            "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
-           "                                most 8 with --spec and for the families with an\n"
-           "                                Engine core of their own; auto: the most whose\n"
+           "                                most 8 with --spec. HYV3 takes an explicit count\n"
+           "                                of 1..64. Qwen3.5 auto selects the most whose\n"
            "                                states and --max-context KV windows fit\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
            "                                (default 1024; 4096 for native MoE experts\n"
            "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
+           "                                DeepSeek-V4.1, up to 2048 for HYV3). With\n"
+           "                                an int8 or rk* KV cache\n"
            "                                a Qwen3.5-core model runs the nearby multiple\n"
            "                                of 128 that best fills the GPU's attention\n"
            "                                waves (up to 256 more)\n" +
@@ -281,6 +282,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
            "                                Windows and WSL2, which decode eagerly by default\n"
            "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
+           "                                HYV3 uses graphs only with device experts\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -385,6 +387,9 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
            "                                (quantized KV, default 0: separate caches)\n"
+           "  --prefix-cache-mib N          HYV3: hold N MiB of the KV pool for shared\n"
+           "                                complete 64-token prefix pages (default 0: off;\n"
+           "                                one page holds 64 tokens)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -401,7 +406,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
+           "                                Inkling 2 (its default). HYV3 uses bf16 or int8\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
@@ -909,6 +914,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-page-budget") {
             options.kv_page_budget_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--prefix-cache-mib") {
+            options.prefix_cache_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefix-cache-mib"), "prefix-cache-mib"));
             continue;
         }
         if (arg == "--kv-capacity") {

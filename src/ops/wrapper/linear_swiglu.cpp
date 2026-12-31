@@ -339,8 +339,12 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
         silu_mul(gate, up, out, stream);
         return;
     }
-    linear(x, gate_weight, gate, policy, ws, stream);
-    linear(x, up_weight, up, policy, ws, stream);
+    // The pair's own calls, packed where linear_together packs them: the GEMV form (up to 16
+    // columns) shares one launch for both parents, and linear_together's contract is that every
+    // output keeps the bytes of its own linear() call.
+    const LinearInto into[2] = {{.weight = &gate_weight, .out = &gate, .policy = policy},
+                                {.weight = &up_weight, .out = &up, .policy = policy}};
+    linear_together(x, std::span<const LinearInto>(into, 2), ws, stream);
     silu_mul(gate, up, out, stream);
 }
 

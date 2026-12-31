@@ -39,8 +39,11 @@ constexpr const char* async_matrix_key() {
     case GGML_TYPE_Q5_0: return "gguf_matrix/q5_0";
     case GGML_TYPE_Q8_0: return "gguf_matrix/q8_0";
     case GGML_TYPE_IQ1_M: return "gguf_matrix/iq1_m";
+    case GGML_TYPE_IQ2_S: return "gguf_matrix/iq2_s";
+    case GGML_TYPE_IQ3_S: return "gguf_matrix/iq3_s"; // NInfer
     case GGML_TYPE_IQ4_XS: return "gguf_matrix/iq4_xs";
     case GGML_TYPE_IQ4_NL: return "gguf_matrix/iq4_nl";
+    case GGML_TYPE_Q3_K: return "gguf_matrix/q3_k"; // NInfer
     case GGML_TYPE_Q4_K: return "gguf_matrix/q4_k";
     case GGML_TYPE_Q5_K: return "gguf_matrix/q5_k";
     case GGML_TYPE_NVFP4: return "gguf_matrix/nvfp4";
@@ -57,8 +60,11 @@ constexpr const char* async_moe_matrix_key() {
     case GGML_TYPE_Q5_0: return "gguf_moe_matrix/q5_0";
     case GGML_TYPE_Q8_0: return "gguf_moe_matrix/q8_0";
     case GGML_TYPE_IQ1_M: return "gguf_moe_matrix/iq1_m";
+    case GGML_TYPE_IQ2_S: return "gguf_moe_matrix/iq2_s";
+    case GGML_TYPE_IQ3_S: return "gguf_moe_matrix/iq3_s"; // NInfer
     case GGML_TYPE_IQ4_XS: return "gguf_moe_matrix/iq4_xs";
     case GGML_TYPE_IQ4_NL: return "gguf_moe_matrix/iq4_nl";
+    case GGML_TYPE_Q3_K: return "gguf_moe_matrix/q3_k"; // NInfer
     case GGML_TYPE_Q4_K: return "gguf_moe_matrix/q4_k";
     case GGML_TYPE_Q5_K: return "gguf_moe_matrix/q5_k";
     case GGML_TYPE_NVFP4: return "gguf_moe_matrix/nvfp4";
@@ -75,6 +81,12 @@ constexpr bool async_matrix_built() {
 // else 4 bytes (rows whose value count is not a whole number of 256-value steps); 0 for none.
 template <ggml_type type>
 constexpr int async_copy_width(std::int64_t row_bytes, std::uintptr_t base) {
+    if constexpr (type == GGML_TYPE_IQ2_S) {
+        return row_bytes % 16 == 0 && base % 16 == 0 ? 16 : 0;
+    }
+    if constexpr (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q3_K) { // NInfer: per-row span offset handles any row stride
+        return base % 16 == 0 ? 16 : 0;
+    }
     constexpr int word = ggml_cuda_mmq_async_word(type);
     if (row_bytes % word == 0 && base % word == 0) { return word; }
     return row_bytes % 4 == 0 && base % 4 == 0 ? 4 : 0;
@@ -139,7 +151,9 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
         if (ggml_cuda_mmq_async_tiles_supported(type, best.J, false) && copy != 0 &&
             rows % best.I == 0 &&
             ggml_cuda_mmq_async_tiles_available(device.cc) &&
-            device_route_schedule(async_matrix_key<type>(), columns) == "async") {
+            (device_route_schedule(async_matrix_key<type>(), columns) == "async" ||
+             (type == GGML_TYPE_IQ2_S &&
+              device_route_schedule(async_matrix_key<type>(), columns).empty()))) {
             const std::size_t async_shared = mmq_get_nbytes_shared(
                 ggml_cuda_mmq_get_config(type, best.J, false, device.cc), device.cc, true);
             if (async_shared <= device.shared_per_block_optin) {
@@ -253,7 +267,8 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
     const int stride_row      = static_cast<int>(row_bytes / block_bytes);
     const auto run = [&](auto tile) {
         constexpr int J = decltype(tile)::value;
-        if constexpr (async_matrix_built<type>()) {
+        if constexpr (async_matrix_built<type>() &&
+                      ggml_cuda_mmq_async_tiles_supported(type, J, false)) { // NInfer
             constexpr int word = ggml_cuda_mmq_async_word(type);
             if (launch.async == word) {
                 launch_matrix<type, J, Dst, accumulate, word>(launch, x, stride_row, rows, k, y,
@@ -261,11 +276,13 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
                                                               stream, partial);
                 return;
             }
-            if (launch.async == 4) {
-                launch_matrix<type, J, Dst, accumulate, 4>(launch, x, stride_row, rows, k, y,
-                                                           columns, out, out_column_stride, f,
-                                                           stream, partial);
-                return;
+            if constexpr (ggml_cuda_mmq_async_word_supported(type, 4)) {
+                if (launch.async == 4) {
+                    launch_matrix<type, J, Dst, accumulate, 4>(launch, x, stride_row, rows, k, y,
+                                                               columns, out, out_column_stride, f,
+                                                               stream, partial);
+                    return;
+                }
             }
         }
         launch_matrix<type, J, Dst, accumulate>(launch, x, stride_row, rows, k, y, columns, out,
@@ -384,7 +401,10 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
     if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
         if (ggml_cuda_mmq_async_tiles_supported(type, best.J, false) && copy != 0 &&
             ggml_cuda_mmq_async_tiles_available(device.cc) &&
-            device_route_schedule(async_moe_matrix_key<type>(), columns) == "async") {
+            (device_route_schedule(async_moe_matrix_key<type>(), columns) == "async" ||
+             ((type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ||
+               type == GGML_TYPE_Q3_K) && // NInfer: IQ3_S and Q3_K default
+              device_route_schedule(async_moe_matrix_key<type>(), columns).empty()))) {
             const std::size_t async_shared = mmq_get_nbytes_shared(
                 ggml_cuda_mmq_get_config(type, best.J, false, device.cc), device.cc, true);
             if (async_shared <= device.shared_per_block_optin) {
@@ -461,17 +481,20 @@ void moe_matrix_product_impl(const void* const* experts, std::int64_t row_bytes,
     const int stride_row = static_cast<int>(row_bytes / block_bytes);
     const auto run = [&](auto tile) {
         constexpr int J = decltype(tile)::value;
-        if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
+        if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8 &&
+                      ggml_cuda_mmq_async_tiles_supported(type, J, false)) { // NInfer
             constexpr int word = ggml_cuda_mmq_async_word(type);
             if (launch.async == word) {
                 return launch_moe_matrix<type, J, word>(launch, experts, stride_row, rows, k,
                                                         routing, max_active, pairs, y, y_scale,
                                                         out, stream);
             }
-            if (launch.async == 4) {
-                return launch_moe_matrix<type, J, 4>(launch, experts, stride_row, rows, k,
-                                                     routing, max_active, pairs, y, y_scale, out,
-                                                     stream);
+            if constexpr (ggml_cuda_mmq_async_word_supported(type, 4)) {
+                if (launch.async == 4) {
+                    return launch_moe_matrix<type, J, 4>(launch, experts, stride_row, rows, k,
+                                                         routing, max_active, pairs, y, y_scale, out,
+                                                         stream);
+                }
             }
         }
         launch_moe_matrix<type, J, 0, prec>(launch, experts, stride_row, rows, k, routing,

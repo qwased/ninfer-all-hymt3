@@ -126,7 +126,12 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
  * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
- * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
+ * scale=1/sqrt(256). D=128 supports group 8 with Hkv=1..4 and BF16 or INT8-G64 storage
+ * at scale=1/sqrt(128). The latter uses normalized H128 keys and two 64-element scale groups.
+ * Its query is transformed and quantized as its key. The INT8 route multiplies FP16 probabilities
+ * by FP16-decoded V, the BF16 route uses the shared BF16 attention profile. Both accumulate in
+ * FP32 and may split narrow calls across the keys. Neither supports position-split ranks.
+ * q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
  * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
  * [B], and the cache is BF16, INT8-G64, row-scaled FP8-E4M3FN, NVFP4-G16, or K8V4. valid_columns is
  * either contiguous device I32 [B] or an empty Tensor meaning every row has W live columns. This
@@ -142,8 +147,8 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * through the inert tail; an empty row uses zero positions. Other tail values are safe dummies.
  * Tail columns do not mutate cache and produce exact BF16 zero.
  *
- * The registered prompt route consumes the paged cache directly and requires zero transient
- * workspace. Small-T routes may use the split state returned by the capacity query below.
+ * All routes consume the paged cache directly. Narrow calls and split prompt routes may use
+ * the transient state returned by the capacity query below.
  *
  * The caller guarantees that the maximum p+1 over live rows lies within envelope. The envelope is
  * a host launch/workspace resource promise over that batch maximum, not a mask and not persistent
@@ -216,7 +221,8 @@ void causal_attention_merge_partials(std::span<const float* const> partials, std
 /**
  * Read-only single-sequence causal attention over an already populated cache.
  *
- * q/out are contiguous BF16 [256,24|16,T], positions is contiguous sequential device I32 [T],
+ * q/out are contiguous BF16 [D,Hq,T] for the registered geometries above, positions is
+ * contiguous sequential device I32 [T],
  * and cache geometry, visible rows, scale, numerical oracle, envelope, alias, and workspace rules
  * are the same as causal_softmax_attention. The Op accepts no new K/V and leaves every cache byte
  * unchanged; out is completely overwritten.
@@ -230,7 +236,7 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
 /**
  * Return transient capacity for every W in the inclusive interval at one exact batch size. The
  * head geometry, cache dtype, and execution envelope are fixed implementation-profile inputs.
- * Invalid profiles or intervals throw; an interval containing only prompt routes returns zero.
+ * Invalid profiles or intervals throw. Calls without transient state require zero capacity.
  */
 [[nodiscard]] std::size_t causal_softmax_attention_workspace_capacity_bytes(
     AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
@@ -252,8 +258,9 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
 /**
  * Return how many small-T launches such a call makes: one on the small-T route, one per query-row
  * chunk on the chunked route (the chunk width can depend on the envelope), zero on the prompt
- * route. Together with the route family it fixes the call's node sequence, so CUDA Graph planners
- * may update one executable across calls that agree on both.
+ * route. For D128, this counts launches in addition to the main attention kernel (split reduction
+ * and query prequantization, when applicable). Together with the route family it fixes the call's
+ * node sequence, so CUDA Graph planners may update one executable across calls that agree on both.
  */
 [[nodiscard]] int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
                                                             KvCacheStorage cache_storage,

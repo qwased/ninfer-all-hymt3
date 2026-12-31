@@ -31,6 +31,19 @@ int main() {
         (void)ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Float16, 128);
     } catch (const std::invalid_argument&) { geometry_rejected = true; }
     failures += check(geometry_rejected, "native FP16 accepted an unsupported cache geometry");
+    const auto int8_128 = ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Int8Group64, 128);
+    failures += check(int8_128.key.data_dtype == ninfer::DType::I8 &&
+                          int8_128.key.data_leading_extent == 128 &&
+                          int8_128.key.scale_dtype == ninfer::DType::FP16 &&
+                          int8_128.key.scale_leading_extent == 2 &&
+                          int8_128.planes_per_layer() == 4 &&
+                          int8_128.physical_bytes_per_token_head() == 264,
+                      "D128 INT8-G64 must use 128 codes and two FP16 scales per K/V vector");
+    const auto int8_256 = ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Int8Group64, 256);
+    failures += check(int8_256.key.data_leading_extent == 256 &&
+                          int8_256.key.scale_leading_extent == 4 &&
+                          int8_256.physical_bytes_per_token_head() == 528,
+                      "D128 support changed the established D256 INT8-G64 layout");
     const ninfer::runtime::SequenceCapacityCurve curve{
         .main_page_tokens                     = 64,
         .minimum_main_page_groups             = 2,

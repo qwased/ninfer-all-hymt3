@@ -107,6 +107,10 @@ struct RuntimeStats {
     std::uint64_t private_long_anchor_selections     = 0;
     std::uint64_t shared_stable_prefix_selections    = 0;
     std::uint64_t reused_prompt_tokens               = 0;
+    // HYV3 Program prefix cache: requests that adopted a cached prefix and the prompt tokens
+    // they reused. Both stay zero when the cache is disabled.
+    std::uint64_t prefix_cache_hits          = 0;
+    std::uint64_t prefix_cache_reused_tokens = 0;
     std::uint32_t last_selected_frontier_tokens      = 0;
     // Aborted requests whose live state was published as a continuation endpoint.
     std::uint64_t salvaged_continuations = 0;
@@ -176,6 +180,13 @@ struct RuntimeStats {
     // Inkling 2, Qwen3.8-Flash-Next): the sum of its sequences' cached lengths, a retained
     // conversation's included. Zero where KV pages count the occupancy.
     std::uint64_t device_kv_occupied_tokens            = 0;
+    // Logical lengths of active sequences, excluding padding, leases and retained contexts.
+    // Engines that track these peaks keep them until the next submission to an idle engine.
+    struct ActiveKv {
+        std::uint64_t tokens = 0, peak_tokens = 0;
+        std::uint32_t peak_requests = 0, peak_occupied_pages = 0;
+    };
+    std::optional<ActiveKv> active_kv;
     // Un-written growth reservation held by active requests, split out of the occupied totals
     // above. Occupancy alone cannot distinguish KV that exists from KV a request is merely still
     // entitled to, which is what made context-cache starvation invisible in the request log.

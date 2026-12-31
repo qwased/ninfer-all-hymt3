@@ -259,6 +259,106 @@ void test_builtin_parts() {
     }
 }
 
+// The compiled table carries the HYV3 router's tile-4 band at every width on the RTX 5070 Ti alone,
+// and the executor test installs exactly this key: a renamed key or a shifted band has to fail here
+// rather than leave the router on whatever kernel its Op compiles.
+void test_hyv3_router_band() {
+    const std::string rtx5070ti =
+        ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 5070 Ti", 12, 0);
+    expect(rtx5070ti == "nvidia-geforce-rtx-5070-ti-sm120",
+           "the RTX 5070 Ti's hardware class is the one the executor test names");
+    const auto profile = ninfer::runtime::compiled_device_route_profile(rtx5070ti, 70);
+    expect(profile.has_value(), "the RTX 5070 Ti has a compiled profile");
+    if (!profile) { return; }
+    const auto found = profile->routes.find("hyv3_router/bf16/2048x128");
+    expect(found != profile->routes.end(), "the RTX 5070 Ti profile routes the HYV3 router logits");
+    if (found == profile->routes.end()) { return; }
+    expect(same_bands(found->second, {{2048, "tile4"}}),
+           "the HYV3 router takes the tile-4 kernel at every width up to 2048 columns");
+}
+
+// The BF16 row-reuse kernels are enabled on the RTX 5070 Ti alone. The N1 bands cover the shared
+// shapes' measured winning widths and all 1..12 widths of the two dense0 shapes; another card
+// keeps its compiled launches.
+void test_bf16_fp32_rows_bands() {
+    const std::string rtx5070ti =
+        ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 5070 Ti", 12, 0);
+    const auto profile = ninfer::runtime::compiled_device_route_profile(rtx5070ti, 70);
+    expect(profile.has_value(), "the RTX 5070 Ti has a compiled profile");
+    if (!profile) { return; }
+    const auto down = profile->routes.find("bf16_fp32_rows/12/2048x768");
+    expect(down != profile->routes.end(), "the RTX 5070 Ti routes the FP32 rows down entry");
+    if (down != profile->routes.end()) {
+        expect(same_bands(down->second, {{2, ""}, {12, "rows"}}),
+               "the FP32 rows down band selects T=3..12");
+    }
+    const auto pair = profile->routes.find("bf16_fp32_rows/12/768x2048");
+    expect(pair != profile->routes.end(), "the RTX 5070 Ti routes the FP32 rows pair entry");
+    if (pair != profile->routes.end()) {
+        expect(same_bands(pair->second, {{1, "rows"}, {2, ""}, {12, "rows"}}),
+               "the FP32 rows pair band selects T=1 and T=3..12");
+    }
+    const auto dense_pair = profile->routes.find("bf16_fp32_rows/12/6912x2048");
+    expect(dense_pair != profile->routes.end(),
+           "the RTX 5070 Ti routes the dense0 FP32 rows pair entry");
+    if (dense_pair != profile->routes.end()) {
+        expect(same_bands(dense_pair->second, {{12, "rows"}}),
+               "the dense0 FP32 rows pair band covers T=1..12");
+    }
+    const auto dense_down = profile->routes.find("bf16_bf16_rows/12/2048x6912");
+    expect(dense_down != profile->routes.end(),
+           "the RTX 5070 Ti routes the dense0 BF16 rows down entry");
+    if (dense_down != profile->routes.end()) {
+        expect(same_bands(dense_down->second, {{12, "rows"}}),
+               "the dense0 BF16 rows down band covers T=1..12");
+    }
+    expect(profile->origin.find("P1 BF16 row reuse, 2026-12-26") != std::string::npos &&
+               profile->origin.find("N1 BF16 row reuse non-12 and dense0, 2026-12-30") !=
+                   std::string::npos,
+           "the RTX 5070 Ti profile records the P1 and N1 BF16 row-reuse measurements");
+
+    const std::string rtx3090 =
+        ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 3090", 8, 6);
+    const auto other = ninfer::runtime::compiled_device_route_profile(rtx3090, 82);
+    expect(other.has_value(), "the RTX 3090 has a compiled profile");
+    if (other) {
+        expect(other->routes.count("bf16_fp32_rows/12/2048x768") == 0 &&
+                   other->routes.count("bf16_fp32_rows/12/768x2048") == 0 &&
+                   other->routes.count("bf16_fp32_rows/12/6912x2048") == 0 &&
+                   other->routes.count("bf16_bf16_rows/12/2048x6912") == 0,
+               "another card does not route the BF16 row-reuse kernels");
+    }
+
+    // A user profile entry names the key: its band answers over the built-in `rows` choice.
+    ninfer::ops::DeviceRouteProfile user;
+    user.hardware_class  = rtx5070ti;
+    user.multiprocessors = 70;
+    user.routes["bf16_fp32_rows/12/2048x768"] = {{12, ""}};
+    const auto layered = ninfer::runtime::layer_device_route_profiles(user, *profile);
+    expect(same_bands(layered.routes.at("bf16_fp32_rows/12/2048x768"), {{12, ""}}),
+           "a user profile entry overrides the built-in row route");
+    expect(same_bands(layered.routes.at("bf16_fp32_rows/12/768x2048"),
+                      {{1, "rows"}, {2, ""}, {12, "rows"}}),
+           "a key the user profile does not name keeps the built-in row route");
+}
+
+void test_q3_k_single_pair_band() {
+    constexpr auto key = "gguf_moe_gate_up/q3_k/768x2048";
+    const auto entries = ninfer::runtime::parse_device_route_profiles(
+        ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
+    int matching_profiles = 0;
+    for (const auto& entry : entries) {
+        const auto found = entry.profile.routes.find(key);
+        if (found == entry.profile.routes.end()) { continue; }
+        ++matching_profiles;
+        expect(entry.profile.hardware_class == "nvidia-geforce-rtx-5070-ti-sm120" &&
+                   entry.profile.multiprocessors == 70 &&
+                   same_bands(found->second, {{1, "single_pair"}}),
+               "the single-token Q3_K gate/up schedule is profiled only for the RTX 5070 Ti");
+    }
+    expect(matching_profiles == 1, "one compiled profile selects single-token Q3_K gate/up");
+}
+
 void test_layering() {
     ninfer::ops::DeviceRouteProfile lower;
     lower.hardware_class = "test-gpu-sm86";
@@ -456,6 +556,9 @@ int main() {
     test_compiled_table_parses();
     test_compiled_table_names_catalog_schedules();
     test_builtin_parts();
+    test_hyv3_router_band();
+    test_bf16_fp32_rows_bands();
+    test_q3_k_single_pair_band();
     test_layering();
     test_file_lookup();
     test_file_layers_over_builtin();

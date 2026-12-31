@@ -51,7 +51,6 @@ std::int64_t rms_prefetch_blocks() noexcept {
 bool q8_route(RmsEpilogue epilogue, std::int32_t d, bool aligned2) {
     if (!aligned2) { return false; }
     if (d == 5120) { return !rms_has_gate(epilogue); }
-    if (d == 2048 && epilogue == RmsEpilogue::Plain) { return false; }
     if (d >= 512 && d <= 3072) { return d % 512 == 0; }
     return d >= 64 && d <= 256 && d % 64 == 0 && !(d == 128 && epilogue == RmsEpilogue::Plain);
 }
@@ -75,8 +74,13 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                     std::int32_t d, std::int64_t rows, float eps, bool aligned2,
                     cudaStream_t stream, const gguf::Q8Sink& q8 = {}) {
     const bool quantize = q8.qs != nullptr;
-    if (quantize && (x.dtype != DType::BF16 || weight.dtype != DType::BF16 ||
-                     !q8_route(Epilogue, d, aligned2))) {
+    const bool fp32_d2048_q8 =
+        weight.dtype == DType::FP32 && Epilogue == RmsEpilogue::Plain && d == 2048 &&
+        (reinterpret_cast<std::uintptr_t>(weight.data) & (alignof(float2) - 1)) == 0;
+    if (quantize &&
+        (x.dtype != DType::BF16 ||
+         (!(weight.dtype == DType::BF16) && !fp32_d2048_q8) ||
+         !q8_route(Epilogue, d, aligned2))) {
         throw std::invalid_argument("rmsnorm: no q8 route for these rows");
     }
     if (x.dtype == DType::FP32) {
@@ -100,6 +104,28 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
     auto* out_bf16     = static_cast<__nv_bfloat16*>(out.data);
 
     if (weight.dtype == DType::FP32) {
+        // An FP32 gain takes the D=2048 plain route in the same CTA and reduction as its BF16
+        // form; the other geometries keep the generic fallback, whose fast forms are certified
+        // for BF16 gains only. The float2 gain pairs need an 8-byte aligned base.
+        if constexpr (Epilogue == RmsEpilogue::Plain) {
+            if (aligned2 && d == 2048 &&
+                (reinterpret_cast<std::uintptr_t>(weight.data) & (alignof(float2) - 1)) == 0) {
+                const auto run = [&]<bool Q>() {
+                    rmsnorm_d2048_bf16x2_kernel<Epilogue, float, Q>
+                        <<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
+                            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                            reinterpret_cast<const float2*>(weight.data),
+                            reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                            reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps, q8);
+                };
+                if (quantize) {
+                    run.template operator()<true>();
+                } else {
+                    run.template operator()<false>();
+                }
+                return;
+            }
+        }
         rmsnorm_generic_kernel<Epilogue, float><<<static_cast<unsigned>(rows), 256, 0, stream>>>(
             x_bf16, static_cast<const float*>(weight.data), z_bf16, out_bf16, d, rows, eps);
         return;
@@ -196,11 +222,19 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
     } else if (aligned2 && d == 2048 && Epilogue == RmsEpilogue::Plain) {
         // The 512-thread CTA is faster than 128/256-thread alternatives at every measured DFlash
         // extent and reaches the same-topology payload floor at the prefill endpoint.
-        rmsnorm_d2048_bf16x2_kernel<Epilogue><<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(z_bf16),
-            reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps);
+        const auto run = [&]<bool Q>() {
+            rmsnorm_d2048_bf16x2_kernel<Epilogue, __nv_bfloat16, Q>
+                <<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                    reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                    reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                    reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps, q8);
+        };
+        if (quantize) {
+            run.template operator()<true>();
+        } else {
+            run.template operator()<false>();
+        }
     } else if (aligned2 && d >= 512 && d <= 3072 && d % 512 == 0) {
         // 30 -> 34 registers at Block=256, which is 6 blocks per SM either way under the
         // 1536-thread cap, so this route pays no occupancy for the prefetch and is not gated.

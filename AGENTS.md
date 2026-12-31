@@ -157,7 +157,7 @@ to Blackwell. Upstream (`Neroued/ninfer`) targets `sm_120a` on RTX
 route tables and published measurements are not authoritative here -- every route table this fork
 inherited and re-measured on sm_86 turned out to be wrong by 12-41%. Treat an upstream tuning
 constant as a hypothesis until measured on the card in question. Windows builds and their
-toolchain constraints are in `docs/build-windows.md`; this repository has no Windows test host and
+toolchain constraints are in `docs/build-windows.md`; a local Windows test host is available, and
 the Native release workflow builds native multi-architecture executables but does not run GPU inference.
 
 Generation uses one resident model on one GPU, or split into pipeline stages over up to eight
@@ -314,14 +314,23 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 
 ## Local operations
 
+Treat every backslash in a Windows path as a literal path character: `\n` is two literal path
+characters (a separator followed by a directory name beginning with `n`), never a newline escape.
+
 Use `cmake --build <build-dir> -j` by default. Adjust parallelism when actual resource pressure
 causes failures or interferes with the task, and briefly explain why.
 
 Use a Python 3.11 interpreter explicitly; the default shell's `python3` may be a different
-version, so check it before relying on it. Build trees, artifacts and profiles live where the host
-keeps them (by convention `build/`, `models/`, `profiles/ncu/`, `profiles/nsys/`,
-`profiles/bench/`); the toolchain is CUDA 12.8 or newer, and 13.1 or newer for `120a` (not 13.2.0 or
-13.2.1).
+version, so check it before relying on it. On a Windows host, pass the Python 3.11 interpreter
+explicitly (for example the repository-local `.venv-hyv3\Scripts\python.exe`, or
+`py -V:Astral/CPython3.11.18`); `py -3.11` does not select the uv-managed runtime. Build trees,
+artifacts and profiles live where the host keeps them (by convention `build/`, `models/`,
+`profiles/ncu/`, `profiles/nsys/`, `profiles/bench/`); the toolchain is CUDA 12.8 or newer, and
+13.1 or newer for `120a` (not 13.2.0 or 13.2.1). On a Windows host with several CUDA Toolkits,
+select CUDA 13.3 explicitly for `120a` builds when `nvcc` on `PATH` resolves to another version.
+CMake and Ninja live inside the Visual Studio installations on that host and may not be on `PATH`;
+provide vcpkg and an FFmpeg development tree to CMake through `NINFER_VCPKG_TREE`,
+`NINFER_VCPKG_ROOT` or a classic vcpkg tree as [docs/build-windows.md](docs/build-windows.md) describes.
 Select model artifacts by explicit path, never glob order, modification time, or unqualified
 “latest”. Source checkpoints and large artifacts are prerequisites; download or regenerate them
 only when that work is in scope. Install or upgrade dependencies only when the task needs it.

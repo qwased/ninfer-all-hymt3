@@ -47,13 +47,20 @@ The tile loop has an asynchronous form at each column tile the bridge launches (
 are staged through `cp.async` while the current one is multiplied, the weights unpack from shared
 memory, and the loop takes three barriers an iteration instead of four. The values are unchanged. It
 covers the formats whose 256-value step is a whole number of 8-byte words
-(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at a time,
-Q2_0, PTQ1_0, IQ4_XS and IQ1_M 8 bytes at a time (`cp_async_ca_8`, added to `cp-async.cuh` with a `#pragma
-once` so the kernel header can include it). Rows that start on 4 bytes only, whose value count is
-not a whole number of 256-value steps (Gemma 4's 704- and 2112-wide rows in the 32-value formats),
-copy 4 bytes at a time (`cp_async_ca_4`); the copy width is the kernel's `async_tiles` argument, 0
-for the synchronous loop. Q6_K (210-byte blocks), Q3_K, Q2_K, IQ1_S, IQ2_*, IQ3_* and Q1_0 steps
-start on 2- or 4-byte boundaries and keep the synchronous loop. The form needs `cp.async` (sm_80 and
+(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at
+a time; IQ2_S stages its 82-byte block in a 16B-aligned 96-byte span, and IQ3_S stages its
+110-byte block in a 16B-aligned 128-byte span (IQ3_S only at J = 128); Q3_K stages its 110-byte
+block in the same 16B-aligned 128-byte span at J = 16, 32, 64 and 128. Q2_0, PTQ1_0, IQ4_XS and
+IQ1_M 8 bytes at a time (`cp_async_ca_8`, added to `cp-async.cuh` with a `#pragma once` so the
+kernel header can include it). Rows that start on 4 bytes only, whose value count is not a whole
+number of 256-value steps (Gemma 4's 704- and 2112-wide rows in the 32-value formats), copy 4
+bytes at a time (`cp_async_ca_4`); the copy width is the kernel's `async_tiles` argument, 0 for
+the synchronous loop. IQ2_S reconstructs its block at the span's in-span offset and reads a 4 KB
+selector LUT built from `iq2s_grid`; IQ3_S and Q3_K compute their in-span offset from the row's
+global block index (their 330-byte HYV3 rows are not multiples of 16 bytes), IQ3_S also reads a 2 KB
+copy of `iq3s_grid`, and both copy only `ceil((delta + 110) / 16)` chunks for the last row so no read
+leaves the allocation. Q6_K (210-byte blocks), Q2_K, IQ1_S, IQ2_XS, IQ2_XXS, IQ3_XXS and Q1_0
+steps start on 2- or 4-byte boundaries and keep the synchronous loop. The form needs `cp.async` (sm_80 and
 later builds), the format's step bytes of shared memory per row on top of the loop's own (Q4_K takes
 92.5 KiB at J = 128; Q8_0 fits the 99 KiB of an RTX 3090 only at J = 64 and narrower), and a row
 count that is a whole number of row tiles, since the copy has no row clamp. The bridge selects it

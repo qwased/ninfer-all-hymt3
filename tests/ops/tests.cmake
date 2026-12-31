@@ -55,6 +55,10 @@ ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_kv_int8_d128_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_int8_d128.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_gguf_moe_geglu_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_geglu.cpp"
   LIBRARIES ninfer_ops)
@@ -78,9 +82,12 @@ ninfer_add_op_test(ninfer_dflash2_ops_test
 ninfer_add_op_test(ninfer_softmax_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/d128_int8.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/plain_and_packed.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/context.cpp"
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_softmax_attention_d128_int8_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --d128-only)
 
 add_test(NAME ninfer_softmax_attention_nvfp4_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --nvfp4-only)

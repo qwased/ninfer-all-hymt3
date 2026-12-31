@@ -36,6 +36,23 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
     return value;
 }
 
+// The gain of one BF16x2 pair, widened to floats. Weight is the stored gain element type: BF16
+// pairs are one __nv_bfloat162 per pair, FP32 pairs the float2 at that pair (the launcher admits a
+// float gain only when its base is 8-byte aligned).
+template <typename Weight>
+using RmsGainPairPtr = std::conditional_t<std::is_same_v<Weight, float>, const float2*,
+                                          const __nv_bfloat162*>;
+
+template <typename Weight>
+__device__ __forceinline__ float2 rmsnorm_gain_pair(RmsGainPairPtr<Weight> gain, int pair) {
+    static_assert(std::is_same_v<Weight, __nv_bfloat16> || std::is_same_v<Weight, float>);
+    if constexpr (std::is_same_v<Weight, float>) {
+        return gain[pair];
+    } else {
+        return __bfloat1622float2(gain[pair]);
+    }
+}
+
 // The q8 activation a normed output also lands in (gguf::Q8Sink): the output read as
 // [k, out.numel() / k] columns, the bytes gguf::quantize_vector_activation would write from the
 // stored BF16 output. Output pair `pair` of row `row` (d values a row) is element (row d + 2 pair)
@@ -272,11 +289,14 @@ __launch_bounds__(Block) __global__
 // Implements: include/ninfer/ops/rmsnorm.h
 // Match: aligned contiguous BF16, plain epilogue, D=2048, sm_120a.
 // Algorithm assumptions: exactly two BF16x2 values per thread; one 512-thread CTA owns one row.
-template <RmsEpilogue Epilogue>
+// Weight is BF16 or FP32 (an FP32 gain keeps the same CTA, reduction and stores). Quantize also
+// writes the output's q8 form (gguf::Q8Sink): each half-warp holds the 16 pairs of one
+// 32-value block for both of its pairs, written in one quantize_q8_1_pairs call.
+template <RmsEpilogue Epilogue, typename Weight = __nv_bfloat16, bool Quantize = false>
 __launch_bounds__(512) __global__
-    void rmsnorm_d2048_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+    void rmsnorm_d2048_bf16x2_kernel(const __nv_bfloat162* x, RmsGainPairPtr<Weight> weight,
                                      const __nv_bfloat162* z, __nv_bfloat162* out,
-                                     std::int64_t rows, float eps) {
+                                     std::int64_t rows, float eps, gguf::Q8Sink q8) {
     constexpr int kBlock       = 512;
     constexpr int kPairsPerRow = 1024;
     const std::int64_t row     = static_cast<std::int64_t>(blockIdx.x);
@@ -298,20 +318,28 @@ __launch_bounds__(512) __global__
     __syncthreads();
     const float inv = inv_shared;
 
-    const float2 w0 = __bfloat1622float2(weight[pair0]);
-    const float2 w1 = __bfloat1622float2(weight[pair1]);
+    const float2 w0 = rmsnorm_gain_pair<Weight>(weight, pair0);
+    const float2 w1 = rmsnorm_gain_pair<Weight>(weight, pair1);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
     if constexpr (rms_has_gate(Epilogue)) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
-    out[row_base + pair0] =
+    const __nv_bfloat162 norm0 =
         __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(x0.x, inv, w0.x, z0.x),
                               rmsnorm_epilogue<Epilogue>(x0.y, inv, w0.y, z0.y));
-    out[row_base + pair1] =
+    const __nv_bfloat162 norm1 =
         __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(x1.x, inv, w1.x, z1.x),
                               rmsnorm_epilogue<Epilogue>(x1.y, inv, w1.y, z1.y));
+    out[row_base + pair0] = norm0;
+    out[row_base + pair1] = norm1;
+    if constexpr (Quantize) {
+        RmsQ8Pairs<2> q8_pairs;
+        q8_pairs.hold(0, q8, norm0, row, 2048, pair0);
+        q8_pairs.hold(1, q8, norm1, row, 2048, pair1);
+        q8_pairs.write(q8, 2);
+    }
 }
 
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete

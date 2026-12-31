@@ -85,6 +85,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen4_dense` | [Dense Qwen4](qwen4-dense.md) from its safetensors checkpoint: Q4 MLP gate and up and mixer query and key, Q5 MLP down and the other mixer projections, HC8 (`gguf_q8_0`) hyper-connection matrices, Q8 embedding and MTP block, Q6 head | none |
 | `gemma4_gguf` | Gemma 4 26B-A4B or the dense 31B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way, with `vision` the tower from the release's mmproj | `gguf`, `mtp`, `vision` (mmproj GGUF) |
 | `flint_gguf` | Flint from a llama.cpp GGUF (Unsloth's UD-Q4_K_XL or another quantization): every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] rows of the dense MLP and the shared expert always, the router (BF16 in the GGUF), norms and sinks as FP32 | `gguf` |
+| `hyv3_gguf` | [HY-MT3-30B-A3B](hy-mt3/product/hyv3.md) from llama.cpp's mixed IQ2 GGUF: every matrix in its stored block format, byte for byte, the two routed expert banks as `[expert, gate/up, row, column]`, and the BF16 and FP32 vectors and norms as stored | `gguf` |
 | `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
 | `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF) |
 
@@ -475,6 +476,14 @@ the RoPE base, sigmoid gating with normalized weights, the expert widths) and im
 stored: llama.cpp keeps the experts' gate and up projections as two banks, which the artifact
 interleaves per expert ([gate rows; up rows] of expert 0, then expert 1), moving whole rows only.
 Commands, runtime defaults and measurements: [Flint](flint.md).
+
+### HY-MT3 IQ2 GGUF
+
+`hyv3_gguf` ([`hyv3.py`](../tools/convert/hyv3.py)) imports HY-MT3 from a llama.cpp GGUF with
+`--model` holding the release's `config.json`, tokenizer and chat template and `--source
+gguf=/path/to/Hy-MT3-30B-A3B-IQ2.gguf`. It checks the exact HYV3 geometry and keeps every stored
+block and scale. `python3 -m tests.convert.verify_hyv3` byte-compares the artifact with the GGUF.
+Commands, runtime defaults and measurements: [HY-MT3-30B-A3B](hy-mt3/product/hyv3.md).
 
 ### DeepSeek-V4.1-Flash GGUF releases
 

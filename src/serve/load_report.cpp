@@ -73,6 +73,8 @@ Json load_report(const LoadCapacity& capacity, const LoadSample& sample) {
         {"counters", Json{{"computed_prefill_tokens", stats.computed_prefill_tokens},
                           {"committed_decode_tokens", stats.committed_decode_tokens},
                           {"reused_prompt_tokens", stats.reused_prompt_tokens},
+                          {"prefix_cache_hits", stats.prefix_cache_hits},
+                          {"prefix_cache_reused_tokens", stats.prefix_cache_reused_tokens},
                           {"decode_rounds", stats.decode_rounds},
                           {"decode_row_rounds", stats.decode_row_rounds},
                           {"shared_prefill_passes", stats.shared_prefill_passes},

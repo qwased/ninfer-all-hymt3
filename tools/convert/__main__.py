@@ -46,6 +46,9 @@ from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
 from .hy4_flash import Hy4GGUFShards
 from .hy4_flash import build_model as build_hy4_flash
+from .hyv3 import ARCHITECTURES as HYV3_ARCHITECTURES
+from .hyv3 import RECIPES as HYV3_RECIPES
+from .hyv3 import build_model as build_hyv3
 from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
@@ -156,7 +159,7 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES}
+               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **HYV3_RECIPES, **DSPINE_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -520,6 +523,22 @@ def main(argv=None):
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
             print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
                   f"{report['seconds']:.1f}s", flush=True)
+            return
+        if architectures[0] in HYV3_ARCHITECTURES:
+            if "gguf" not in paths or args.layers or (args.components or "text") != "text":
+                raise ValueError("HYV3 converts its text component from --source gguf=FILE")
+            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            model = build_hyv3(base, gguf, resource_overrides=overrides)
+            recipe = Recipe(model)
+            sources = {"base": base, "gguf": gguf}
+            _function(args.recipe)(model, recipe, sources)
+            if args.override:
+                _function(args.override)(model, recipe, sources)
+            report = convert(model, recipe, args.out, name=args.name,
+                provenance={"converter":"ninfer-v3","recipe":args.recipe,
+                    "sources":{"base":{"path":str(args.model)},"gguf":{"path":str(paths["gguf"])}}},
+                device=args.device, rows_per_chunk=args.rows_per_chunk, max_file_bytes=args.max_file_bytes)
+            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",flush=True)
             return
         if gemma4:
             wanted = (args.components or "text").split(",")

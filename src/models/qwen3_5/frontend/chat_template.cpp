@@ -71,6 +71,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         return {.head = std::string(kInklingHeader), .tail = kInklingCallOpen};
     case ToolCallSyntax::Hy4:
         return {.head = std::string(kHy4CallsOpen) + std::string(kHy4CallOpen), .tail = {}};
+    case ToolCallSyntax::Hyv3:
+        return {.head = "<tool_calls>\n<tool_call>", .tail = "<tool_sep>\n"};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }

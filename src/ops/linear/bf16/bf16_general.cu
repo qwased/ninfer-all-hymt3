@@ -1,6 +1,8 @@
 #include "ops/linear/bf16/bf16_general.cuh"
 #include "core/device_launch.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_simt.cuh"
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/common/bf16_lt.h"
 
@@ -13,6 +15,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -102,6 +105,155 @@ void launch_gemv_together(const Tensor& x, const GemvProducts& products,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// HYV3's BF16 row-reuse kernels: one warp computes RowReuse rows of one projection while each
+// phase's activation packs are read once for all of them. They keep the general GEMV's single
+// FP32 accumulation chain and XOR reduction, so every output keeps that GEMV's bits. The profile
+// keys name the shape family; bands select the widths whose measured Op timings win.
+constexpr int kRowReuseMaxTokens = 12;
+constexpr int kRowReuseWarps     = 4;
+constexpr int kRowReuseRows      = 4;
+constexpr int kRowReuseColumns   = kRowReuseWarps * kRowReuseRows;
+// The profile keys of the four measured shapes: only a card whose profile names them takes these
+// kernels; every other card and every unselected width keeps the GEMV/tile launches above.
+constexpr std::string_view kRowReuseSingleKey    = "bf16_fp32_rows/12/2048x768";
+constexpr std::string_view kRowReusePairKey      = "bf16_fp32_rows/12/768x2048";
+constexpr std::string_view kRowReuseDensePairKey = "bf16_fp32_rows/12/6912x2048";
+constexpr std::string_view kRowReuseDenseDownKey = "bf16_bf16_rows/12/2048x6912";
+
+struct Fp32RowsLaunchCounts {
+    std::uint64_t down      = 0;
+    std::uint64_t pair      = 0;
+    std::uint64_t bf16_down = 0;
+};
+thread_local Fp32RowsLaunchCounts fp32_rows_launch_counts;
+
+static_assert((768 % kRowReuseColumns) == 0 && (2048 % kRowReuseColumns) == 0 &&
+              (6912 % kRowReuseColumns) == 0);
+
+// P is 1 (one weight) or 2 (two weights of one activation, one launch: gate and up).
+template <int P, int N, int K, int W, int R, int Tokens, class Out>
+__global__ __launch_bounds__(W * 32) void bf16_general_row_reuse_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w0,
+    const __nv_bfloat16* __restrict__ w1, Out* __restrict__ out0, Out* __restrict__ out1) {
+    using G = Bf16Geometry<N, K>;
+    using S = Bf16SimtSchedule<W, 1, R, 8, 1, 4, Bf16SimtActivationAccess::WarpPacked,
+                               Bf16WeightCache::Default, Bf16PhaseOrder::Sequential, 1, 1, 1, 1>;
+    static_assert((P == 1 || P == 2) && (N % (W * R)) == 0 && (K % 256) == 0);
+    constexpr int kBlocksPerProduct = N / (W * R);
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int row0  = ((static_cast<int>(blockIdx.x) % kBlocksPerProduct) * W + warp) * R;
+    const bool second = (P == 2 && static_cast<int>(blockIdx.x) >= kBlocksPerProduct);
+    const auto* weight = second ? w1 : w0;
+    Out* out           = second ? out1 : out0;
+    float accumulators[R][Tokens][1] = {};
+    bf16_simt_compute_rows<G, Tokens, S>(x, weight, row0, 0, lane, accumulators);
+#pragma unroll
+    for (int row = 0; row < R; ++row) {
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+            float value = accumulators[row][token][0];
+#pragma unroll
+            for (int offset = 16; offset; offset >>= 1) {
+                value += __shfl_xor_sync(0xffffffffu, value, offset);
+            }
+            if (lane == 0) {
+                Out* destination = out + static_cast<std::int64_t>(token) * N + row0 + row;
+                if constexpr (std::is_same_v<Out, float>) {
+                    *destination = value;
+                } else {
+                    *destination = __float2bfloat16_rn(value);
+                }
+            }
+        }
+    }
+}
+
+template <int P, int N, int K, int W, int R, class Out, int T = 1>
+bool launch_row_reuse_width(std::int32_t tokens, const Tensor& x, const void* w0, const void* w1,
+                            void* out0, void* out1, cudaStream_t stream) {
+    if constexpr (T < kRowReuseMaxTokens) {
+        if (tokens != T) {
+            return launch_row_reuse_width<P, N, K, W, R, Out, T + 1>(tokens, x, w0, w1, out0, out1,
+                                                                     stream);
+        }
+    }
+    constexpr int kBlocks = P * N / (W * R);
+    bf16_general_row_reuse_kernel<P, N, K, W, R, T, Out>
+        <<<kBlocks, W * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(w0),
+            static_cast<const __nv_bfloat16*>(w1), static_cast<Out*>(out0),
+            static_cast<Out*>(out1));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// The shared down projection (N=2048, K=768): a full FP32 result.
+bool launch_fp32_rows_single(std::int32_t tokens, const Tensor& x, const Weight& weight,
+                             Tensor& out, cudaStream_t stream) {
+    if (device_route_schedule(kRowReuseSingleKey, tokens) != "rows") { return false; }
+    if (tokens < 1 || tokens > kRowReuseMaxTokens || out.dtype != DType::FP32 || weight.n != 2048 ||
+        weight.k != 768 || out.ne[0] != 2048 || out.ne[1] != tokens) {
+        return false;
+    }
+    const bool launched = launch_row_reuse_width<1, 2048, 768, kRowReuseWarps, kRowReuseRows,
+                                                  float>(
+        tokens, x, weight.qdata, nullptr, out.data, nullptr, stream);
+    if (launched) { ++fp32_rows_launch_counts.down; }
+    return launched;
+}
+
+// The dense0 down projection (N=2048, K=6912): a BF16 result.
+bool launch_bf16_rows_single(std::int32_t tokens, const Tensor& x, const Weight& weight,
+                             Tensor& out, cudaStream_t stream) {
+    if (device_route_schedule(kRowReuseDenseDownKey, tokens) != "rows") { return false; }
+    if (tokens < 1 || tokens > kRowReuseMaxTokens || out.dtype != DType::BF16 || weight.n != 2048 ||
+        weight.k != 6912 || out.ne[0] != 2048 || out.ne[1] != tokens) {
+        return false;
+    }
+    const bool launched =
+        launch_row_reuse_width<1, 2048, 6912, kRowReuseWarps, kRowReuseRows, __nv_bfloat16>(
+            tokens, x, weight.qdata, nullptr, out.data, nullptr, stream);
+    if (launched) { ++fp32_rows_launch_counts.bf16_down; }
+    return launched;
+}
+
+// The gate/up pairs (two weights into two FP32 tensors, one launch): shared N=768,K=2048 and
+// dense0 N=6912,K=2048.
+bool launch_fp32_rows_pair(const Tensor& x, std::span<const Bf16VectorProduct> products,
+                           cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    if (tokens < 1 || tokens > kRowReuseMaxTokens || products.size() != 2) { return false; }
+    const Bf16VectorProduct& first  = products[0];
+    const Bf16VectorProduct& second = products[1];
+    const auto full_fp32 = [&](const Bf16VectorProduct& product, std::int32_t n) {
+        return product.weight != nullptr && product.out != nullptr && product.row == 0 &&
+               product.out->dtype == DType::FP32 && product.weight->n == n &&
+               product.weight->k == 2048 && product.out->ne[0] == n &&
+               product.out->ne[1] == tokens;
+    };
+    if (device_route_schedule(kRowReusePairKey, tokens) == "rows" && full_fp32(first, 768) &&
+        full_fp32(second, 768)) {
+        const bool launched = launch_row_reuse_width<2, 768, 2048, kRowReuseWarps, kRowReuseRows,
+                                                       float>(
+            tokens, x, first.weight->qdata, second.weight->qdata, first.out->data,
+            second.out->data, stream);
+        if (launched) { ++fp32_rows_launch_counts.pair; }
+        return launched;
+    }
+    if (device_route_schedule(kRowReuseDensePairKey, tokens) == "rows" &&
+        full_fp32(first, 6912) && full_fp32(second, 6912)) {
+        const bool launched = launch_row_reuse_width<2, 6912, 2048, kRowReuseWarps, kRowReuseRows,
+                                                       float>(
+            tokens, x, first.weight->qdata, second.weight->qdata, first.out->data,
+            second.out->data, stream);
+        if (launched) { ++fp32_rows_launch_counts.pair; }
+        return launched;
+    }
+    return false;
+}
+
 // The GEMV form at a runtime width 1..kGemvMaxTokens, each width its own instantiation.
 template <class Out, int T = 1>
 void launch_gemv_width(std::int32_t tokens, const Tensor& x, const Weight& weight, Tensor& out,
@@ -137,6 +289,11 @@ void bf16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cu
     // cuBLAS while a handle exists; without one, fall through to the SIMT tile kernel below.
     if (T >= kCublasMinTokens && bf16_cublas_gemm(x, weight, out, stream)) { return; }
     if (T <= kGemvMaxTokens && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
+        if constexpr (std::is_same_v<Out, float>) {
+            if (launch_fp32_rows_single(T, x, weight, out, stream)) { return; }
+        } else {
+            if (launch_bf16_rows_single(T, x, weight, out, stream)) { return; }
+        }
         return launch_gemv_width<Out>(T, x, weight, out, stream);
     }
     const dim3 grid(static_cast<unsigned>((N + kTileN - 1) / kTileN),
@@ -153,6 +310,17 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 }
 
 } // namespace
+
+std::uint64_t bf16_fp32_rows_launch_count(Bf16Fp32RowsKernel kernel) noexcept {
+    switch (kernel) {
+    case Bf16Fp32RowsKernel::Down: return fp32_rows_launch_counts.down;
+    case Bf16Fp32RowsKernel::Pair: return fp32_rows_launch_counts.pair;
+    case Bf16Fp32RowsKernel::Bf16Down: return fp32_rows_launch_counts.bf16_down;
+    }
+    return 0;
+}
+
+void reset_bf16_fp32_rows_launch_counts() noexcept { fp32_rows_launch_counts = {}; }
 
 bool bf16_general_vector(const Tensor& x, const Weight& weight) {
     const std::int32_t T = x.ne[1];
@@ -176,6 +344,7 @@ void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorPro
             throw std::invalid_argument("bf16 vector products: a product outside the GEMV form");
         }
     }
+    if (launch_fp32_rows_pair(x, products, stream)) { return; }
     for (std::size_t first = 0; first < products.size(); first += kGemvTogether) {
         GemvProducts launch{};
         std::int32_t blocks = 0;

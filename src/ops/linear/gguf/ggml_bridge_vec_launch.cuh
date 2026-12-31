@@ -127,6 +127,12 @@ void vec_launch(const VecJobs& jobs, int columns, bool fused, cudaStream_t strea
 template <>
 void vec_launch<GGML_TYPE_PTQ1_0>(const VecJobs& jobs, int columns, bool fused, cudaStream_t stream);
 [[nodiscard]] int ptq1_vector_columns();
+// Q8_0's products take that unit's single-pass K = 2048 kernel at 9..12 columns and its generic
+// fallback otherwise (ggml_vec_q8_0.cu). No unit that names vec_launch<GGML_TYPE_Q8_0> -- the type
+// dispatch of ggml_bridge.cu -- may instantiate the generic template: a definition of it in another
+// unit would let the linker take that instead of the specialization, silently dropping it.
+template <>
+void vec_launch<GGML_TYPE_Q8_0>(const VecJobs& jobs, int columns, bool fused, cudaStream_t stream);
 // Whether the lane kernel takes `columns` columns, which read the transposed activation.
 [[nodiscard]] bool ptq1_lane_takes(int columns);
 

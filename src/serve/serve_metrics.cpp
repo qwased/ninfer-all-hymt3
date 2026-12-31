@@ -233,6 +233,19 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
                  : ratio(kv_tokens, static_cast<double>(capacity.kv_capacity_tokens)));
     append(out, "llamacpp:kv_cache_tokens", "gauge", "Tokens held in the device KV cache.",
            kv_tokens);
+    if (const auto& kv = stats.active_kv) {
+        append(out, "ninfer:active_kv_tokens", "gauge",
+               "Tokens written for active requests, excluding page padding and reservations.",
+               static_cast<double>(kv->tokens));
+        append(out, "ninfer:peak_active_kv_tokens", "gauge",
+               "Peak written tokens across active requests in the current or last busy period.",
+               static_cast<double>(kv->peak_tokens));
+        append(out, "ninfer:peak_active_requests", "gauge",
+               "Peak concurrent requests in the current or last busy period.", kv->peak_requests);
+        append(out, "ninfer:peak_occupied_kv_pages", "gauge",
+               "Peak main KV pages including leases in the current or last busy period.",
+               kv->peak_occupied_pages);
+    }
     append(out, "llamacpp:requests_processing", "gauge", "Requests holding an execution lane.",
            static_cast<double>(stats.running_requests));
     append(out, "llamacpp:requests_deferred", "gauge", "Requests waiting for admission.",

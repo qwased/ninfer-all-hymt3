@@ -99,6 +99,9 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
 }
 
 bool rmsnorm_quantize_supported(const Tensor& weight, bool unit_offset, bool gated) {
+    if (weight.dtype == DType::FP32) {
+        return weight.ne[0] == 2048 && !unit_offset && !gated;
+    }
     return weight.dtype == DType::BF16 &&
            detail::rmsnorm_q8_route(weight.ne[0], unit_offset, gated);
 }
